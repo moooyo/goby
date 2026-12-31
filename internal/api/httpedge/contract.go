@@ -37,6 +37,7 @@ type BinaryBody struct{}
 type TextBody struct{}
 
 var (
+	noBodyType     = reflect.TypeOf(NoBody{})
 	binaryBodyType = reflect.TypeOf(BinaryBody{})
 	textBodyType   = reflect.TypeOf(TextBody{})
 )
@@ -78,9 +79,10 @@ type OpMeta struct {
 	AllowColdOrigin     bool   // true only for explicit playback routes allowed to touch cold media storage
 	PathParams          []ParamSpec
 	QueryParams         []ParamSpec
-	RequestBody         any
-	RequestBodyOptional bool
-	RequestContentType  string
+	RequestBody            any
+	RequestBodyOptional    bool
+	RequireJSONContentType bool // reject missing or non-JSON Content-Type with 415 before reading body
+	RequestContentType     string
 	SuccessStatus       int
 	Responses           []ResponseSpec
 }
@@ -243,11 +245,11 @@ func prepareTypedMeta[Req, Resp any](meta OpMeta) (OpMeta, reflect.Type) {
 	return meta, reqType
 }
 
-func decodeOpJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, optional, fromCookie bool) error {
-	if fromCookie && !optional && strings.TrimSpace(r.Header.Get("Content-Type")) == "" {
-		return httputil.ErrUnsupportedMediaType
+func decodeOpJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, allowEmpty, requireCT bool) error {
+	if err := httputil.ValidateJSONContentType(r, requireCT); err != nil {
+		return err
 	}
-	return httputil.DecodeJSONBody(w, r, dst, maxBytes, optional)
+	return httputil.DecodeJSONBody(w, r, dst, maxBytes, allowEmpty)
 }
 
 func handleTyped[Req, Resp any](
@@ -257,12 +259,18 @@ func handleTyped[Req, Resp any](
 	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req, audit *AuditScope) (Resp, error),
 ) {
 	meta, reqType := prepareTypedMeta[Req, Resp](meta)
-	hasReqBody := reqType.Kind() == reflect.Struct && reqType.NumField() > 0
+	hasReqBody := reqType.Kind() == reflect.Struct &&
+		reqType != noBodyType &&
+		reqType != binaryBodyType &&
+		reqType != textBodyType &&
+		(reqType.NumField() > 0 || meta.RequestBody != nil)
 	maxBytes := meta.MaxBodyBytes
 	if maxBytes <= 0 {
 		maxBytes = MaxJSONBodyBytes
 	}
 	optionalBody := meta.RequestBodyOptional
+	allowEmptyBody := optionalBody || (hasReqBody && reqType.NumField() == 0)
+	requireJSONCT := meta.RequireJSONContentType
 	decodeErrMsg := meta.DecodeErrorMessage
 	successStatus := meta.SuccessStatus
 	action := meta.AuditAction
@@ -274,7 +282,8 @@ func handleTyped[Req, Resp any](
 		}
 		var req Req
 		if hasReqBody {
-			if err := decodeOpJSONBody(w, r, &req, maxBytes, optionalBody, fromCookie); err != nil {
+			requireCT := requireJSONCT || (fromCookie && !optionalBody)
+			if err := decodeOpJSONBody(w, r, &req, maxBytes, allowEmptyBody, requireCT); err != nil {
 				var status int
 				if errors.Is(err, httputil.ErrUnsupportedMediaType) {
 					WriteError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
@@ -283,6 +292,12 @@ func handleTyped[Req, Resp any](
 					status = writeDecodedError(w, err, decodeErrMsg)
 				}
 				emitAudit("", status)
+				return
+			}
+		} else if requireJSONCT {
+			if err := httputil.ValidateJSONContentType(r, true); err != nil {
+				WriteError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+				emitAudit("", http.StatusUnsupportedMediaType)
 				return
 			}
 		}

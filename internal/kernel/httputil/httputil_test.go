@@ -20,6 +20,8 @@ func TestDecodeJSONBodyContentType(t *testing.T) {
 		"",
 		"application/json",
 		"application/json; charset=utf-8",
+		"application/json;\tcharset=utf-8",
+		"\tapplication/json\t",
 		"Application/JSON; Charset=UTF-8",
 		"application/problem+json",
 		"application/merge-patch+json; charset=utf-8",
@@ -42,6 +44,8 @@ func TestDecodeJSONBodyContentType(t *testing.T) {
 	}
 
 	invalidTypes := []string{
+		"\t",
+		"   ",
 		"text/plain",
 		"text/plain; charset=utf-8",
 		"multipart/form-data; boundary=abc",

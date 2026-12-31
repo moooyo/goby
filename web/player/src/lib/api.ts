@@ -10,7 +10,11 @@ import {
   type PasskeySummary,
   type User,
 } from '@goby/shared/nativeSdk';
-import { createPasskeyCredential, getPasskeyCredential } from '@goby/shared/passkey';
+import {
+  assertPasskeySupported,
+  createPasskeyCredential,
+  getPasskeyCredential,
+} from '@goby/shared/passkey';
 
 export * from '@goby/shared/nativeSdk';
 
@@ -82,12 +86,19 @@ function getOrCreateDeviceId(storage: StorageLike | null): string {
 export class PlayerApiClient extends GobyNativeClient {
   private readonly storage: StorageLike | null;
   private session: PlayerAuthSession | null = null;
+  private changingPasswordSessionId: number | null = null;
 
   constructor(baseUrl = '', storage: StorageLike | null = getLocalStorage()) {
     super(baseUrl);
     this.http.setCredentials('same-origin');
     this.storage = storage;
     this.setUnauthorizedHandler(() => {
+      if (
+        this.changingPasswordSessionId !== null &&
+        this.session?.sessionId === this.changingPasswordSessionId
+      ) {
+        return;
+      }
       this.clearSession();
     });
   }
@@ -96,14 +107,36 @@ export class PlayerApiClient extends GobyNativeClient {
     return this.session;
   }
 
+  getAuthEpoch(): number {
+    return this.http.getAuthEpoch();
+  }
+
+  isChangingPasswordForSession(sessionId: number): boolean {
+    return this.changingPasswordSessionId === sessionId;
+  }
+
   setSession(next: PlayerAuthSession | null): void {
+    const prev = this.session;
     this.session = next;
     this.setToken(next?.token || null);
-    this.http.setCookieAuth(next !== null);
+    if (next === null) {
+      this.changingPasswordSessionId = null;
+      this.http.setCookieAuth(false);
+    } else {
+      const sameSession =
+        prev !== null &&
+        prev.sessionId === next.sessionId &&
+        prev.user.id === next.user.id &&
+        prev.token === next.token;
+      if (!sameSession || !this.http.hasCookieAuth()) {
+        this.http.setCookieAuth(true);
+      }
+    }
     emitSessionChanged();
   }
 
   clearSession(): void {
+    this.changingPasswordSessionId = null;
     if (this.session === null && this.getToken() === null && !this.http.hasCookieAuth()) {
       return;
     }
@@ -111,10 +144,14 @@ export class PlayerApiClient extends GobyNativeClient {
   }
 
   async restoreCookieSession(signal?: AbortSignal): Promise<PlayerAuthSession | null> {
+    const startEpoch = this.http.getAuthEpoch();
     try {
       const me = await this.v1('getCurrentUser', {
         options: { signal, suppressUnauthorized: true },
       });
+      if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+        return null;
+      }
       const next: PlayerAuthSession = {
         token: '',
         sessionId: me.session_id,
@@ -140,8 +177,15 @@ export class PlayerApiClient extends GobyNativeClient {
   }
 
   async loginWithPasskey(signal?: AbortSignal): Promise<PlayerAuthSession> {
+    assertPasskeySupported();
+    const startEpoch = this.http.getAuthEpoch();
     const deviceId = getOrCreateDeviceId(this.storage);
     const challenge = await this.beginPasskeyLogin(signal);
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     const credential = await getPasskeyCredential(challenge.options, signal);
     const res = await this.finishPasskeyAuthenticate(
       challenge.challenge_id,
@@ -149,6 +193,7 @@ export class PlayerApiClient extends GobyNativeClient {
       CLIENT_NAME,
       deviceId,
       signal,
+      startEpoch,
     );
     const next: PlayerAuthSession = {
       token: res.access_token,
@@ -160,35 +205,44 @@ export class PlayerApiClient extends GobyNativeClient {
   }
 
   async registerPasskey(name: string, signal?: AbortSignal): Promise<PasskeySummary> {
+    assertPasskeySupported();
+    const startEpoch = this.http.getAuthEpoch();
     const challenge = await this.beginPasskeyRegistration(signal);
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     const credential = await createPasskeyCredential(challenge.options, signal);
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     return this.finishPasskeyRegistration(challenge.challenge_id, name, credential, signal);
   }
 
   override async logout(signal?: AbortSignal): Promise<void> {
-    try {
-      if (this.http.hasAuth()) {
-        await this.v1('logoutNative', { options: { signal } });
-      }
-    } finally {
-      this.setSession(null);
+    const hadAuth = this.http.hasAuth();
+    const token = this.getToken();
+    this.setSession(null);
+    if (!hadAuth) {
+      return;
     }
+    await this.dispatchTrackedLogout(token, signal);
   }
 
-  override async getMe(signal?: AbortSignal): Promise<MeResponse> {
-    const me = await super.getMe(signal);
+  override async getMe(
+    signal?: AbortSignal,
+    opts?: { suppressUnauthorized?: boolean },
+  ): Promise<MeResponse> {
+    const me = await super.getMe(signal, opts);
     if (this.session) {
       this.session = {
         ...this.session,
         sessionId: me.session_id,
         user: me.user,
       };
-    } else {
-      this.setSession({
-        token: '',
-        sessionId: me.session_id,
-        user: me.user,
-      });
     }
     return me;
   }
@@ -198,14 +252,23 @@ export class PlayerApiClient extends GobyNativeClient {
     newPassword: string,
     signal?: AbortSignal,
   ): Promise<PlayerAuthSession> {
-    const res = await this.changeOwnPassword(currentPassword, newPassword, signal);
-    const next: PlayerAuthSession = {
-      token: res.access_token,
-      sessionId: res.session_id,
-      user: res.user,
-    };
-    this.setSession(next);
-    return next;
+    const rotatingSessionId = this.session?.sessionId ?? null;
+    this.changingPasswordSessionId = rotatingSessionId;
+    try {
+      const res = await this.changeOwnPassword(currentPassword, newPassword, signal);
+      this.changingPasswordSessionId = null;
+      const next: PlayerAuthSession = {
+        token: res.access_token,
+        sessionId: res.session_id,
+        user: res.user,
+      };
+      this.setSession(next);
+      return next;
+    } finally {
+      if (this.changingPasswordSessionId === rotatingSessionId) {
+        this.changingPasswordSessionId = null;
+      }
+    }
   }
 
   async updatePreferences(
@@ -214,12 +277,11 @@ export class PlayerApiClient extends GobyNativeClient {
   ): Promise<MeResponse> {
     const res = await this.updateOwnPreferences(uiPrefs, signal);
     if (this.session) {
-      const updated: PlayerAuthSession = {
+      this.setSession({
         ...this.session,
         sessionId: res.session_id,
         user: res.user,
-      };
-      this.setSession(updated);
+      });
     }
     return res;
   }

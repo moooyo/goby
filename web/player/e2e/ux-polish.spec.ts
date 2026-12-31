@@ -688,6 +688,11 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
         return;
       }
 
+      if (method === 'GET' && path === '/api/v1/auth/me/passkeys') {
+        await json(200, { passkeys: [] });
+        return;
+      }
+
       if (method === 'PATCH' && path === '/api/v1/auth/me/preferences') {
         const payload = (req.postDataJSON() ?? {}) as { ui_prefs?: Record<string, unknown> };
         const patch = payload.ui_prefs ?? {};

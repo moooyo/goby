@@ -1399,7 +1399,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	}
 
 	// Update Alice's UI preferences on nodeA.
-	updated, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, map[string]any{
+	updated, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, 0, map[string]any{
 		"preferred_audio_lang": "jpn",
 		"preferred_sub_lang":   "zho",
 		"auto_play_next":       false,
@@ -1461,7 +1461,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	}
 
 	// Clearing a key with nil also preserves AuthGen/PolicyVersion and refreshes peer cache.
-	cleared, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, map[string]any{"preferred_sub_lang": nil})
+	cleared, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, 0, map[string]any{"preferred_sub_lang": nil})
 	if err != nil {
 		t.Fatalf("UpdateOwnPreferences clear key: %v", err)
 	}
@@ -1482,7 +1482,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	if _, err := standalone.ResolveToken(ctx, aliceTok1); err != nil {
 		t.Fatalf("standalone ResolveToken warm: %v", err)
 	}
-	if _, err := standalone.UpdateOwnPreferences(ctx, alice.ID, map[string]any{"theme": "oled"}); err != nil {
+	if _, err := standalone.UpdateOwnPreferences(ctx, alice.ID, 0, map[string]any{"theme": "oled"}); err != nil {
 		t.Fatalf("standalone UpdateOwnPreferences: %v", err)
 	}
 	pLocal, err := standalone.ResolveToken(ctx, aliceTok1)
@@ -1978,12 +1978,31 @@ func TestV13ChangeOwnPasswordWithSessionAndRevokeSessionUserID(t *testing.T) {
 	})
 
 	// Wrong password fails cleanly with ErrUnauthorized.
-	if _, _, err := svc.ChangeOwnPasswordWithSession(ctx, user.ID, "wrong-pass", "new-password-456", "Web", "d1", "native", time.Hour); !errors.Is(err, ErrUnauthorized) {
+	if _, _, err := svc.ChangeOwnPasswordWithSession(ctx, user.ID, p1.SessionID, "wrong-pass", "new-password-456", "Web", "d1", "native", time.Hour); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("wrong password err = %v, want ErrUnauthorized", err)
 	}
 
+	// Revoking the caller session blocks ChangeOwnPasswordWithSession with ErrSessionRevoked
+	// without rotating password_hash or minting a replacement session.
+	tokRevoked, pRevoked, err := svc.Authenticate(ctx, "alice-rot", "old-password-123", "Web", "d-rev", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate #rev: %v", err)
+	}
+	if err := svc.RevokeSession(ctx, pRevoked.SessionID); err != nil {
+		t.Fatalf("RevokeSession(rev): %v", err)
+	}
+	if _, _, err := svc.ChangeOwnPasswordWithSession(ctx, user.ID, pRevoked.SessionID, "old-password-123", "hijack-pass-999", "Web", "d-rev", "native", time.Hour); !errors.Is(err, ErrSessionRevoked) {
+		t.Fatalf("revoked caller session err = %v, want ErrSessionRevoked", err)
+	}
+	if _, err := svc.ResolveToken(ctx, tokRevoked); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("revoked token unexpectedly resolved: %v", err)
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
 	// Valid change atomically updates password, bumps auth_gen, revokes prior sessions, and mints replacement session.
-	newTok, newP, err := svc.ChangeOwnPasswordWithSession(ctx, user.ID, "old-password-123", "new-password-456", "Web", "d1", "native", 2*time.Hour)
+	newTok, newP, err := svc.ChangeOwnPasswordWithSession(ctx, user.ID, p1.SessionID, "old-password-123", "new-password-456", "Web", "d1", "native", 2*time.Hour)
 	if err != nil {
 		t.Fatalf("ChangeOwnPasswordWithSession: %v", err)
 	}
@@ -2247,6 +2266,18 @@ func (r *v13MemRepo) loadStartupDeletedUsers(_ context.Context, now time.Time, v
 	return nil
 }
 
+func (r *v13MemRepo) ListUserSessions(_ context.Context, userID int64, now time.Time) ([]Session, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []Session
+	for _, s := range r.sessions {
+		if s.UserID == userID && s.RevokedAt == nil && s.ExpiresAt.After(now) {
+			out = append(out, s.Clone())
+		}
+	}
+	return out, nil
+}
+
 func (r *v13MemRepo) UpdatePasswordHash(_ context.Context, userID int64, hash string, now time.Time) (UserAuthState, []int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -2378,7 +2409,7 @@ func TestV13IdentityInMemoryAuthGenGatePasswordRotateSingleEventAndTombstoneWarm
 	svc.OnRevocation(func(e RevocationEntry) { events = append(events, e) })
 
 	// OPT-5 + OPT-1: Single revocation event with UserID + RevokedSessionIDs, replacement session works.
-	newTok, newP, err := svc.ChangeOwnPasswordWithSession(ctx, user.ID, "rotated-password-456", "final-password-789", "Web", "d1", "native", time.Hour)
+	newTok, newP, err := svc.ChangeOwnPasswordWithSession(ctx, user.ID, p1.SessionID, "rotated-password-456", "final-password-789", "Web", "d1", "native", time.Hour)
 	if err != nil {
 		t.Fatalf("ChangeOwnPasswordWithSession: %v", err)
 	}

@@ -505,3 +505,86 @@ func TestClientIPMultiHeaderSpoofingAndNonAuthErrorEndAttempt(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginRateLimiterRecordSuccessPreservesSiblingInFlightSlots(t *testing.T) {
+	now := time.Now()
+	lim := NewLoginRateLimiter(LoginRateLimiterConfig{
+		MaxFailuresPerPair: 3,
+		FailureWindow:      5 * time.Minute,
+		MaxFailuresPerIP:   10,
+		IPFailureWindow:    5 * time.Minute,
+		InFlightTTL:        10 * time.Second,
+		Now:                func() time.Time { return now },
+	})
+
+	a1, ok1, _ := lim.BeginAttemptTracked("198.51.100.10", "alice")
+	now = now.Add(time.Millisecond)
+	a2, ok2, _ := lim.BeginAttemptTracked("198.51.100.10", "alice")
+	now = now.Add(time.Millisecond)
+	a3, ok3, _ := lim.BeginAttemptTracked("198.51.100.10", "alice")
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("expected 3 initial attempts allowed, got %v/%v/%v", ok1, ok2, ok3)
+	}
+	if _, ok4, _ := lim.BeginAttemptTracked("198.51.100.10", "alice"); ok4 {
+		t.Fatal("4th concurrent attempt should be blocked while 3 are in flight")
+	}
+
+	// Completing a1 with RecordSuccessTracked must release ONLY a1's slot,
+	// preserving a2 and a3 so only 1 additional concurrent attempt is admitted.
+	lim.RecordSuccessTracked(a1)
+	now = now.Add(time.Millisecond)
+	a4, ok4, _ := lim.BeginAttemptTracked("198.51.100.10", "alice")
+	if !ok4 {
+		t.Fatal("expected 1 slot freed after a1 succeeded")
+	}
+	if _, ok5, _ := lim.BeginAttemptTracked("198.51.100.10", "alice"); ok5 {
+		t.Fatal("a5 should be blocked because a2, a3, and a4 are still in flight")
+	}
+
+	lim.EndAttemptTracked(a2)
+	lim.EndAttemptTracked(a3)
+	lim.EndAttemptTracked(a4)
+
+	// RecordIPSuccessForUser clears prior per-(IP, user) password failures while
+	// preserving any live sibling in-flight slots for that pair.
+	f1, ok, _ := lim.BeginAttemptTracked("198.51.100.11", "bob")
+	if !ok {
+		t.Fatal("expected f1 allowed")
+	}
+	lim.RecordFailureTracked(f1)
+	now = now.Add(time.Millisecond)
+	f2, ok, _ := lim.BeginAttemptTracked("198.51.100.11", "bob")
+	if !ok {
+		t.Fatal("expected f2 allowed")
+	}
+	lim.RecordFailureTracked(f2)
+	now = now.Add(time.Millisecond)
+	f3, ok, _ := lim.BeginAttemptTracked("198.51.100.11", "bob")
+	if !ok {
+		t.Fatal("expected f3 allowed")
+	}
+	// Pair (ip, bob) is now full (2 failures + 1 live in-flight f3).
+	if _, okBlocked, _ := lim.BeginAttemptTracked("198.51.100.11", "bob"); okBlocked {
+		t.Fatal("expected pair (ip, bob) blocked while 2 failures + 1 in-flight active")
+	}
+	ipAttempt, okIP, _ := lim.AllowIPTracked("198.51.100.11")
+	if !okIP {
+		t.Fatal("expected AllowIPTracked allowed")
+	}
+	lim.RecordIPSuccessForUser(ipAttempt, "bob")
+	// 2 failures were cleared while f3 stays in flight -> 2 more slots available, 3rd blocked.
+	now = now.Add(time.Millisecond)
+	b1, okB1, _ := lim.BeginAttemptTracked("198.51.100.11", "bob")
+	now = now.Add(time.Millisecond)
+	b2, okB2, _ := lim.BeginAttemptTracked("198.51.100.11", "bob")
+	if !okB1 || !okB2 {
+		t.Fatalf("expected 2 slots available after RecordIPSuccessForUser, got %v/%v", okB1, okB2)
+	}
+	if _, okB3, _ := lim.BeginAttemptTracked("198.51.100.11", "bob"); okB3 {
+		t.Fatal("expected 3rd slot blocked because f3 + b1 + b2 fill MaxFailuresPerPair=3")
+	}
+	lim.EndAttemptTracked(f3)
+	lim.EndAttemptTracked(b1)
+	lim.EndAttemptTracked(b2)
+}
+

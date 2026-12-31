@@ -220,11 +220,27 @@ func Load(getenv func(string) string) (Config, error) {
 		trustedProxies = parsed
 	}
 
+	rawRPIDEnv := getenv("GOBY_WEBAUTHN_RP_ID")
+	if err := validateWebAuthnEnvASCII("GOBY_WEBAUTHN_RP_ID", rawRPIDEnv); err != nil {
+		return Config{}, err
+	}
+
 	var webAuthnRPOrigins []string
-	if raw := p.str("GOBY_WEBAUTHN_RP_ORIGINS", ""); p.err == nil && raw != "" {
-		for _, part := range strings.Split(raw, ",") {
-			if trimmed := strings.TrimSpace(part); trimmed != "" {
-				webAuthnRPOrigins = append(webAuthnRPOrigins, trimmed)
+	if rawOriginsEnv := getenv("GOBY_WEBAUTHN_RP_ORIGINS"); rawOriginsEnv != "" {
+		if err := validateWebAuthnEnvASCII("GOBY_WEBAUTHN_RP_ORIGINS", rawOriginsEnv); err != nil {
+			return Config{}, err
+		}
+		if strings.TrimSpace(rawOriginsEnv) != "" {
+			for _, part := range strings.Split(rawOriginsEnv, ",") {
+				trimmed := strings.TrimSpace(part)
+				if trimmed == "" {
+					return Config{}, fmt.Errorf("config: invalid GOBY_WEBAUTHN_RP_ORIGINS %q: contains empty origin entry", rawOriginsEnv)
+				}
+				if canonical, _, ok := identity.CanonicalizeWebAuthnOrigin(trimmed); ok {
+					webAuthnRPOrigins = append(webAuthnRPOrigins, canonical)
+				} else {
+					webAuthnRPOrigins = append(webAuthnRPOrigins, trimmed)
+				}
 			}
 		}
 	}
@@ -246,7 +262,7 @@ func Load(getenv func(string) string) (Config, error) {
 		SecretsFile:          p.str("GOBY_SECRETS_FILE", ""),
 		TicketSecret:         getenv("GOBY_TICKET_SECRET"),
 		TicketPreviousSecret: getenv("GOBY_TICKET_PREVIOUS_SECRET"),
-		WebAuthnRPID:         p.str("GOBY_WEBAUTHN_RP_ID", ""),
+		WebAuthnRPID:         strings.ToLower(strings.TrimSpace(rawRPIDEnv)),
 		WebAuthnRPOrigins:    webAuthnRPOrigins,
 
 		// PostgreSQL
@@ -382,11 +398,22 @@ func (c Config) validateSecurityAndMetadata() error {
 		{"GOBY_MEDIA_WORKER_BIN", c.HelperBin}, {"GOBY_VIDEO_WORKER_BIN", c.VideoWorkerBin}, {"GOBY_CPU_WORKER_BIN", c.CPUWorkerBin},
 		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir}, {"GOBY_FONT_DIR", c.FontDir}, {"GOBY_METRICS_TOKEN", c.MetricsToken},
 		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken}, {"GOBY_UI_DIR", c.UIDir}, {"GOBY_SECRETS_FILE", c.SecretsFile},
-		{"GOBY_METADATA_PROVIDERS", c.MetadataProviders},
+		{"GOBY_METADATA_PROVIDERS", c.MetadataProviders}, {"GOBY_WEBAUTHN_RP_ID", c.WebAuthnRPID},
 	} {
 		if strings.ContainsAny(f.val, "\x00\r\n") {
 			return fmt.Errorf("config: %s contains control characters", f.env)
 		}
+	}
+	for _, rawOrigin := range c.WebAuthnRPOrigins {
+		if strings.ContainsAny(rawOrigin, "\x00\r\n") {
+			return fmt.Errorf("config: GOBY_WEBAUTHN_RP_ORIGINS contains control characters")
+		}
+		if _, _, ok := identity.CanonicalizeWebAuthnOrigin(rawOrigin); !ok {
+			return fmt.Errorf("config: invalid GOBY_WEBAUTHN_RP_ORIGINS entry %q: must be a valid http:// or https:// origin without path, query, or malformed port", rawOrigin)
+		}
+	}
+	if err := identity.ValidateWebAuthnConfig(c.WebAuthnRPID, c.WebAuthnRPOrigins); err != nil {
+		return fmt.Errorf("config: invalid WebAuthn settings: %w", err)
 	}
 	if strings.TrimSpace(c.MetadataProviders) != "" {
 		if _, err := metadata.ParseProviderSpecs(c.MetadataProviders); err != nil {
@@ -528,4 +555,16 @@ func (c Config) EnvBootstrapConfig(
 		Libraries:     libs,
 		Logger:        logger,
 	}
+}
+
+func validateWebAuthnEnvASCII(name, value string) error {
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] == 0x7f {
+			return fmt.Errorf("config: %s contains ASCII control characters", name)
+		}
+		if value[i] > 0x7f {
+			return fmt.Errorf("config: %s contains non-ASCII characters; use Punycode (ASCII A-labels)", name)
+		}
+	}
+	return nil
 }

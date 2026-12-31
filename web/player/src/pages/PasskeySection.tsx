@@ -31,6 +31,39 @@ function formatPasskeyTime(iso?: string): string {
   }
 }
 
+function formatPasskeyError(err: unknown, mode: 'load' | 'register' | 'delete'): string {
+  if (err instanceof NativeApiError) {
+    if (err.status === 429) {
+      return '操作过于频繁，请稍后再试。';
+    }
+    if (err.status === 403 && err.code === 'user_disabled') {
+      return '当前账号已停用，无法管理 Passkey。';
+    }
+    if (err.code === 'passkey_exists') {
+      return '该 Passkey 已绑定到当前服务器。';
+    }
+    if (err.code === 'invalid_challenge') {
+      return '绑定验证已超时，请重新点击「绑定 Passkey」。';
+    }
+    if (err.code === 'attestation_failed') {
+      return 'Passkey 验证未通过，请重试。';
+    }
+    if (err.status === 400 && /maximum number of passkeys/i.test(err.message)) {
+      return '当前账号绑定的 Passkey 数量已达上限（32 个），请先删除不用的密钥。';
+    }
+    if (err.status === 400 && /WebAuthn origin/i.test(err.message)) {
+      return '当前访问地址无法完成 Passkey 验证，请通过 HTTPS 域名（或 localhost）访问。';
+    }
+    if (err.status === 503) {
+      return '服务器暂不可用，请稍后再试。';
+    }
+  }
+  if (mode === 'load') {
+    return '无法载入 Passkey 列表，请稍后重试。';
+  }
+  return mode === 'register' ? '绑定 Passkey 失败，请稍后重试。' : '删除 Passkey 失败，请稍后重试。';
+}
+
 export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: PasskeySectionProps) {
   const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -42,61 +75,75 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
   const [error, setError] = useState('');
   const mountedRef = useRef(true);
   const activeUserIdRef = useRef(userId);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
   const supported = isPasskeySupported();
   const actionBusy = registering || deletingId !== null;
+  const registerDisabled = actionBusy || loading;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      loadAbortRef.current?.abort();
       actionAbortRef.current?.abort();
-      actionAbortRef.current = null;
     };
   }, []);
 
-  useEffect(() => {
-    activeUserIdRef.current = userId;
-    actionAbortRef.current?.abort();
-    actionAbortRef.current = null;
-  }, [userId]);
-
-  const loadPasskeys = useCallback(async (signal?: AbortSignal) => {
+  const loadPasskeys = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     const reqUserId = activeUserIdRef.current;
     setLoading(true);
     setLoadFailed(false);
+    setError('');
     try {
-      const res = await api.listOwnPasskeys(signal);
-      if (signal?.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
+      const res = await api.listOwnPasskeys(controller.signal);
+      if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
         return;
       }
       setPasskeys(res.passkeys ?? []);
       setLoadFailed(false);
       setError('');
     } catch (err) {
-      if (signal?.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
+      if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
         return;
       }
       setLoadFailed(true);
-      setError(err instanceof Error ? err.message : '无法载入 Passkey 列表。');
+      setError(formatPasskeyError(err, 'load'));
     } finally {
-      if (!signal?.aborted && mountedRef.current && activeUserIdRef.current === reqUserId) {
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
+      if (!controller.signal.aborted && mountedRef.current && activeUserIdRef.current === reqUserId) {
         setLoading(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
+    activeUserIdRef.current = userId;
+    actionAbortRef.current?.abort();
+    actionAbortRef.current = null;
+    setPasskeys([]);
+    setLoadFailed(false);
+    setNameInput('');
+    setRegistering(false);
+    setDeletingId(null);
     setConfirmDeleteId(null);
-    void loadPasskeys(controller.signal);
-    return () => controller.abort();
+    setError('');
+    void loadPasskeys();
+    return () => {
+      loadAbortRef.current?.abort();
+    };
   }, [userId, loadPasskeys]);
 
   async function handleRegister(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (actionBusy) return;
+    if (registerDisabled) return;
     const reqUserId = activeUserIdRef.current;
+    const wasLoadFailed = loadFailed;
     const controller = new AbortController();
     actionAbortRef.current = controller;
     setRegistering(true);
@@ -108,28 +155,25 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
       if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
         return;
       }
-      setPasskeys((prev) => [created, ...prev]);
-      setLoadFailed(false);
       setNameInput('');
       onNotify(`已绑定 Passkey「${created.name}」，网页端现已启用无密码登录。`);
+      if (wasLoadFailed) {
+        void loadPasskeys();
+      } else {
+        setPasskeys((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      }
     } catch (err) {
       if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
         return;
       }
       if (isPasskeyCancelledError(err)) {
         setError('已取消 Passkey 绑定。');
-      } else if (isPasskeyAlreadyRegisteredError(err) || (err instanceof NativeApiError && err.status === 409)) {
+      } else if (isPasskeyAlreadyRegisteredError(err)) {
         setError('该 Passkey 已绑定到当前服务器。');
       } else if (isPasskeyUnsupportedError(err)) {
-        setError('当前浏览器或非 HTTPS 访问环境不支持 Passkey。');
-      } else if (err instanceof NativeApiError && err.status === 429) {
-        setError('操作过于频繁，请稍后再试。');
-      } else if (err instanceof NativeApiError && err.code === 'invalid_challenge') {
-        setError('绑定验证已超时，请重新点击「绑定 Passkey」。');
-      } else if (err instanceof NativeApiError && err.message) {
-        setError(err.message);
+        setError('当前浏览器或访问地址不支持 Passkey，请通过 HTTPS 域名访问。');
       } else {
-        setError('绑定 Passkey 失败，请稍后重试。');
+        setError(formatPasskeyError(err, 'register'));
       }
     } finally {
       if (actionAbortRef.current === controller) {
@@ -153,14 +197,15 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
       if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
         return;
       }
-      let remainingCount = 0;
-      setPasskeys((prev) => {
-        const next = prev.filter((item) => item.id !== pk.id);
-        remainingCount = next.length;
-        return next;
-      });
       setConfirmDeleteId(null);
-      if (remainingCount === 0) {
+      const refreshed = await api.listOwnPasskeys(controller.signal);
+      if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
+        return;
+      }
+      const next = refreshed.passkeys ?? [];
+      setPasskeys(next);
+      setLoadFailed(false);
+      if (next.length === 0) {
         onNotify(`已删除「${pk.name}」，网页端已恢复密码登录。`);
       } else {
         onNotify(`已删除 Passkey「${pk.name}」。`);
@@ -169,7 +214,12 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
       if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
         return;
       }
-      setError(err instanceof Error ? err.message : '删除 Passkey 失败。');
+      if (err instanceof NativeApiError && err.status === 404) {
+        setConfirmDeleteId(null);
+        void loadPasskeys();
+        return;
+      }
+      setError(formatPasskeyError(err, 'delete'));
     } finally {
       if (actionAbortRef.current === controller) {
         actionAbortRef.current = null;
@@ -193,7 +243,7 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
         )}
       </div>
       <div className="settings-card">
-        {!loadFailed && (
+        {!loading && !loadFailed && (
           <div className="settings-row settings-passkey-policy">
             <span className="settings-row-description">
               {passwordlessActive
@@ -224,7 +274,7 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
         ) : passkeys.length === 0 ? (
           <p className="settings-empty">尚未绑定任何 Passkey</p>
         ) : (
-          <ul className="settings-device-list">
+          <ul className="settings-passkey-list" aria-label="已绑定的 Passkey">
             {passkeys.map((pk) => {
               const confirming = confirmDeleteId === pk.id;
               const isLast = passkeys.length === 1;
@@ -241,7 +291,7 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
                           <span className="settings-device-badge">已同步</span>
                         )}
                         {pk.clone_warning && (
-                          <span className="settings-device-badge settings-pill-btn--danger">
+                          <span className="settings-device-badge settings-device-badge--danger">
                             异常已拦截
                           </span>
                         )}
@@ -310,15 +360,15 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
               aria-label="Passkey 名称"
               value={nameInput}
               onChange={(event) => setNameInput(event.currentTarget.value)}
-              disabled={actionBusy}
+              disabled={registerDisabled}
             />
-            <button type="submit" className="settings-pill-btn" disabled={actionBusy}>
+            <button type="submit" className="settings-pill-btn" disabled={registerDisabled}>
               {registering ? '请在设备上验证…' : '绑定 Passkey'}
             </button>
           </form>
         ) : (
           <p className="settings-empty">
-            当前浏览器或非 HTTPS 访问环境不支持 Passkey，请通过 HTTPS 打开页面后再绑定。
+            当前浏览器或访问地址不支持 Passkey，请通过 HTTPS 域名（或 localhost）打开页面后再绑定。
           </p>
         )}
       </div>

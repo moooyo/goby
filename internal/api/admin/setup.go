@@ -259,6 +259,7 @@ func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request, 
 		return InitializeSetupResponse{}, apiErr
 	}
 
+	httpedge.NewTrustedProxyMatcher(h.trustedProxies).SetSessionCookie(w, r, resp.AccessToken, 24*time.Hour)
 	h.audit(w, r, identity.Principal{User: resp.User, SessionID: resp.SessionID}, "setup.initialize", fmt.Sprintf("user:%d", resp.User.ID), http.StatusCreated)
 	return resp, nil
 }

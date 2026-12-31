@@ -193,6 +193,7 @@ func (r *revocationMemIdentityRepo) UpdatePasswordHash(_ context.Context, userID
 func (r *revocationMemIdentityRepo) UpdatePasswordAndCreateSession(
 	_ context.Context,
 	userID int64,
+	callerSessionID int64,
 	expectedAuthGen int64,
 	passwordHash string,
 	session identity.Session,
@@ -203,13 +204,21 @@ func (r *revocationMemIdentityRepo) UpdatePasswordAndCreateSession(
 	defer r.mu.Unlock()
 	u, ok := r.users[userID]
 	if !ok {
+		if callerSessionID > 0 || expectedAuthGen > 0 {
+			return identity.User{}, identity.Session{}, nil, identity.ErrSessionRevoked
+		}
 		return identity.User{}, identity.Session{}, nil, identity.ErrNotFound
 	}
 	if u.Disabled {
 		return identity.User{}, identity.Session{}, nil, identity.ErrDisabled
 	}
-	if expectedAuthGen > 0 && u.AuthGen != expectedAuthGen {
-		return identity.User{}, identity.Session{}, nil, identity.ErrUnauthorized
+	if callerSessionID > 0 {
+		sess, exists := r.sessions[callerSessionID]
+		if !exists || sess.UserID != userID || sess.RevokedAt != nil || !sess.ExpiresAt.After(now.UTC()) {
+			return identity.User{}, identity.Session{}, nil, identity.ErrSessionRevoked
+		}
+	} else if expectedAuthGen > 0 && u.AuthGen != expectedAuthGen {
+		return identity.User{}, identity.Session{}, nil, identity.ErrSessionRevoked
 	}
 	u.PasswordHash = passwordHash
 	u.AuthGen++
@@ -579,7 +588,7 @@ func TestNodeOnRevocationDetachesPlaybackAndCompute(t *testing.T) {
 	}
 	startLive(alice.ID, aliceP6.SessionID, 1006, 7)
 
-	_, aliceP7, err := node.Identity().ChangeOwnPasswordWithSession(ctx, alice.ID, "reset-pass-456", "final-pass-789", "Web", "d6", "native", time.Hour)
+	_, aliceP7, err := node.Identity().ChangeOwnPasswordWithSession(ctx, alice.ID, aliceP6.SessionID, "reset-pass-456", "final-pass-789", "Web", "d6", "native", time.Hour)
 	if err != nil {
 		t.Fatalf("ChangeOwnPasswordWithSession: %v", err)
 	}
@@ -590,7 +599,7 @@ func TestNodeOnRevocationDetachesPlaybackAndCompute(t *testing.T) {
 
 	// 5. UpdateOwnPreferences (RefreshTokenOnly) and EnableUser must NOT detach active playback.
 	startLive(alice.ID, aliceP7.SessionID, 1007, 8)
-	if _, err := node.Identity().UpdateOwnPreferences(ctx, alice.ID, map[string]any{"subtitle_scale": 1.1}); err != nil {
+	if _, err := node.Identity().UpdateOwnPreferences(ctx, alice.ID, aliceP7.SessionID, map[string]any{"subtitle_scale": 1.1}); err != nil {
 		t.Fatalf("UpdateOwnPreferences: %v", err)
 	}
 	if err := node.Identity().EnableUser(ctx, alice.ID); err != nil {

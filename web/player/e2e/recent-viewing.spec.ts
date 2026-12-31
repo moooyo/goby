@@ -22,6 +22,7 @@ async function install(page: Page) {
     }
     if (pathname === '/api/v1/home') return route.fulfill({ json: { views: [], latest: [], resume: [], next_up: [] } });
     if (pathname === '/api/v1/auth/me/sessions') return route.fulfill({ json: { sessions: [] } });
+    if (pathname === '/api/v1/auth/me/passkeys') return route.fulfill({ json: { passkeys: [] } });
     if (pathname === '/api/v1/auth/me/viewing-statistics') {
       return route.fulfill({ json: { watched_movies: 0, watched_episodes: 0, estimated_content_ms: 0 } });
     }

@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -117,6 +118,9 @@ func (h *Handler) handleListUsers(_ http.ResponseWriter, r *http.Request, _ iden
 
 	page, err := h.identity.ListUsersPage(r.Context(), filter)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return UsersResponse{}, err
+		}
 		if errors.Is(err, identity.ErrInvalidCursor) {
 			return UsersResponse{}, httpedge.BadRequest("invalid pagination cursor")
 		}
@@ -172,6 +176,8 @@ func (h *Handler) handleCreateUser(_ http.ResponseWriter, r *http.Request, _ ide
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, context.Canceled):
+			return identity.User{}, err
 		case errors.Is(err, identity.ErrConflict):
 			return identity.User{}, httpedge.Conflict("user_exists", "username already exists")
 		case errors.Is(err, bcrypt.ErrPasswordTooLong):
@@ -213,6 +219,9 @@ func (h *Handler) handleUpdateUserPolicy(_ http.ResponseWriter, r *http.Request,
 		AllowedLibraries:  req.AllowedLibraries,
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return identity.User{}, err
+		}
 		if errors.Is(err, identity.ErrNotFound) {
 			return identity.User{}, httpedge.NotFound("user not found")
 		}
@@ -221,18 +230,28 @@ func (h *Handler) handleUpdateUserPolicy(_ http.ResponseWriter, r *http.Request,
 	return updated, nil
 }
 
-func (h *Handler) handleDisableUser(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+func (h *Handler) clearSelfSessionCookie(w http.ResponseWriter, r *http.Request, targetUserID, callerUserID int64) {
+	if targetUserID == callerUserID {
+		httpedge.NewTrustedProxyMatcher(h.trustedProxies).ClearMatchingSessionCookie(w, r)
+	}
+}
+
+func (h *Handler) handleDisableUser(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
 	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
 	}
 	audit.SetTarget(fmt.Sprintf("user:%d", userID))
 	if err := h.identity.DisableUser(r.Context(), userID); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return httpedge.NoBody{}, err
+		}
 		if errors.Is(err, identity.ErrNotFound) {
 			return httpedge.NoBody{}, httpedge.NotFound("user not found")
 		}
 		return httpedge.NoBody{}, httpedge.InternalError("failed to disable user")
 	}
+	h.clearSelfSessionCookie(w, r, userID, principal.User.ID)
 	return httpedge.NoBody{}, nil
 }
 
@@ -243,6 +262,9 @@ func (h *Handler) handleEnableUser(_ http.ResponseWriter, r *http.Request, _ ide
 	}
 	audit.SetTarget(fmt.Sprintf("user:%d", userID))
 	if err := h.identity.EnableUser(r.Context(), userID); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return httpedge.NoBody{}, err
+		}
 		if errors.Is(err, identity.ErrNotFound) {
 			return httpedge.NoBody{}, httpedge.NotFound("user not found")
 		}
@@ -251,7 +273,7 @@ func (h *Handler) handleEnableUser(_ http.ResponseWriter, r *http.Request, _ ide
 	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleResetUserPassword(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req ResetPasswordRequest, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request, principal identity.Principal, req ResetPasswordRequest, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
 	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
@@ -265,6 +287,8 @@ func (h *Handler) handleResetUserPassword(_ http.ResponseWriter, r *http.Request
 	}
 	if err := h.identity.ResetPassword(r.Context(), userID, req.Password); err != nil {
 		switch {
+		case errors.Is(err, context.Canceled):
+			return httpedge.NoBody{}, err
 		case errors.Is(err, identity.ErrNotFound):
 			return httpedge.NoBody{}, httpedge.NotFound("user not found")
 		case errors.Is(err, bcrypt.ErrPasswordTooLong):
@@ -273,6 +297,7 @@ func (h *Handler) handleResetUserPassword(_ http.ResponseWriter, r *http.Request
 			return httpedge.NoBody{}, httpedge.InternalError("failed to reset password")
 		}
 	}
+	h.clearSelfSessionCookie(w, r, userID, principal.User.ID)
 	return httpedge.NoBody{}, nil
 }
 
@@ -283,6 +308,9 @@ func (h *Handler) handleListUserSessions(_ http.ResponseWriter, r *http.Request,
 	}
 	sessions, err := h.identity.ListUserSessions(r.Context(), userID)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return UserSessionsResponse{}, err
+		}
 		if errors.Is(err, identity.ErrNotFound) {
 			return UserSessionsResponse{}, httpedge.NotFound("user not found")
 		}
@@ -302,17 +330,23 @@ func (h *Handler) handleListUserSessions(_ http.ResponseWriter, r *http.Request,
 	return UserSessionsResponse{Sessions: out, Total: len(out)}, nil
 }
 
-func (h *Handler) handleRevokeSession(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
 	sessionID, ok := httpedge.ParsePositiveID(r.PathValue("sessionId"))
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
 	}
 	audit.SetTarget(fmt.Sprintf("session:%d", sessionID))
 	if err := h.identity.RevokeSession(r.Context(), sessionID); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return httpedge.NoBody{}, err
+		}
 		if errors.Is(err, identity.ErrNotFound) {
 			return httpedge.NoBody{}, httpedge.NotFound("session not found")
 		}
 		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
+	}
+	if sessionID == principal.SessionID {
+		httpedge.NewTrustedProxyMatcher(h.trustedProxies).ClearMatchingSessionCookie(w, r)
 	}
 	return httpedge.NoBody{}, nil
 }
@@ -325,10 +359,12 @@ func (h *Handler) handleListUserPasskeys(_ http.ResponseWriter, r *http.Request,
 	passkeys, err := h.identity.ListUserPasskeys(r.Context(), userID)
 	if err != nil {
 		switch {
+		case errors.Is(err, context.Canceled):
+			return UserPasskeysResponse{}, err
 		case errors.Is(err, identity.ErrNotFound):
 			return UserPasskeysResponse{}, httpedge.NotFound("user not found")
 		case errors.Is(err, identity.ErrPasskeyUnsupported):
-			return UserPasskeysResponse{Passkeys: []identity.PasskeySummary{}, Total: 0}, nil
+			return UserPasskeysResponse{}, httpedge.ServiceUnavailable("passkey authentication unavailable")
 		default:
 			return UserPasskeysResponse{}, httpedge.InternalError("failed to list user passkeys")
 		}
@@ -340,7 +376,7 @@ func (h *Handler) handleListUserPasskeys(_ http.ResponseWriter, r *http.Request,
 	return UserPasskeysResponse{Passkeys: out, Total: len(out)}, nil
 }
 
-func (h *Handler) handleClearUserPasskeys(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+func (h *Handler) handleClearUserPasskeys(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
 	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
@@ -348,6 +384,8 @@ func (h *Handler) handleClearUserPasskeys(_ http.ResponseWriter, r *http.Request
 	audit.SetTarget(fmt.Sprintf("user:%d", userID))
 	if _, err := h.identity.ClearUserPasskeys(r.Context(), userID); err != nil {
 		switch {
+		case errors.Is(err, context.Canceled):
+			return httpedge.NoBody{}, err
 		case errors.Is(err, identity.ErrNotFound):
 			return httpedge.NoBody{}, httpedge.NotFound("user not found")
 		case errors.Is(err, identity.ErrPasskeyUnsupported):
@@ -356,5 +394,6 @@ func (h *Handler) handleClearUserPasskeys(_ http.ResponseWriter, r *http.Request
 			return httpedge.NoBody{}, httpedge.InternalError("failed to clear user passkeys")
 		}
 	}
+	h.clearSelfSessionCookie(w, r, userID, principal.User.ID)
 	return httpedge.NoBody{}, nil
 }

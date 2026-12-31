@@ -131,6 +131,10 @@ async function setupFixtures(page: Page) {
       });
     }
 
+    if (path === '/api/v1/auth/me/passkeys') {
+      return route.fulfill({ json: { passkeys: [] } });
+    }
+
     if (path === '/api/v1/auth/me/viewing-statistics') {
       return route.fulfill({
         json: { watched_movies: 12, watched_episodes: 38, estimated_content_ms: 144_000_000 },

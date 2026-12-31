@@ -1,6 +1,7 @@
 package httpedge
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -62,6 +63,11 @@ func NewTrustedProxyMatcher(entries []string) TrustedProxyMatcher {
 	return TrustedProxyMatcher{prefixes: identity.ParseTrustedProxyPrefixes(entries)}
 }
 
+// HasPrefixes reports whether any trusted reverse-proxy IPs or CIDRs are configured.
+func (m TrustedProxyMatcher) HasPrefixes() bool {
+	return len(m.prefixes) > 0
+}
+
 // ContainsRequest reports whether r.RemoteAddr belongs to a configured trusted proxy.
 func (m TrustedProxyMatcher) ContainsRequest(r *http.Request) bool {
 	if r == nil || len(m.prefixes) == 0 {
@@ -70,6 +76,8 @@ func (m TrustedProxyMatcher) ContainsRequest(r *http.Request) bool {
 	host := strings.TrimSpace(r.RemoteAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
@@ -93,24 +101,27 @@ func (m TrustedProxyMatcher) IsSecureRequest(r *http.Request) bool {
 	return strings.EqualFold(rightmostForwardedProto(r), "https")
 }
 
-// EffectiveHost returns the public request host for r, honoring the rightmost
-// X-Forwarded-Host header strictly when r.RemoteAddr matches a trusted proxy.
+// EffectiveHost returns the request host for r (r.Host, falling back to
+// r.URL.Host). Reverse proxies must preserve Host (e.g. Caddy default or Nginx
+// `proxy_set_header Host $http_host`); untrusted X-Forwarded-Host headers are
+// deliberately ignored to prevent host spoofing behind proxies that do not strip them.
 func (m TrustedProxyMatcher) EffectiveHost(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	if m.ContainsRequest(r) {
-		if fh := rightmostForwardedHost(r); fh != "" {
-			return fh
-		}
-	}
-	if h := strings.TrimSpace(r.Host); h != "" {
-		return h
+	if r.Host != "" {
+		return r.Host
 	}
 	if r.URL != nil {
-		return strings.TrimSpace(r.URL.Host)
+		return r.URL.Host
 	}
 	return ""
+}
+
+// ClientIP returns the canonical client IP for r, honoring X-Forwarded-For /
+// X-Real-IP strictly when r.RemoteAddr belongs to a configured trusted proxy.
+func (m TrustedProxyMatcher) ClientIP(r *http.Request) string {
+	return identity.ClientIPWithTrustedProxies(r, m.prefixes)
 }
 
 // SetSessionCookie writes the HttpOnly, SameSite=Lax goby_session cookie on w,
@@ -125,21 +136,24 @@ func (m TrustedProxyMatcher) ClearSessionCookie(w http.ResponseWriter, r *http.R
 	clearSessionCookie(w, m.IsSecureRequest(r))
 }
 
-func rightmostForwardedProto(r *http.Request) string {
-	vals := r.Header.Values("X-Forwarded-Proto")
-	for i := len(vals) - 1; i >= 0; i-- {
-		parts := strings.Split(vals[i], ",")
-		for j := len(parts) - 1; j >= 0; j-- {
-			if p := strings.TrimSpace(parts[j]); p != "" {
-				return p
-			}
+// ClearMatchingSessionCookie expires the goby_session cookie on w only when r
+// authenticated via the session cookie (no Authorization: Bearer header) or
+// when the browser's goby_session cookie matches the Bearer token being revoked.
+func (m TrustedProxyMatcher) ClearMatchingSessionCookie(w http.ResponseWriter, r *http.Request) {
+	if r == nil {
+		return
+	}
+	if bearerTok, ok := ExtractBearerToken(r.Header.Get("Authorization")); ok {
+		cookieTok, hasCookie := ExtractSessionCookie(r)
+		if !hasCookie || subtle.ConstantTimeCompare([]byte(bearerTok), []byte(cookieTok)) != 1 {
+			return
 		}
 	}
-	return ""
+	m.ClearSessionCookie(w, r)
 }
 
-func rightmostForwardedHost(r *http.Request) string {
-	vals := r.Header.Values("X-Forwarded-Host")
+func rightmostForwardedProto(r *http.Request) string {
+	vals := r.Header.Values("X-Forwarded-Proto")
 	for i := len(vals) - 1; i >= 0; i-- {
 		parts := strings.Split(vals[i], ",")
 		for j := len(parts) - 1; j >= 0; j-- {
@@ -285,9 +299,14 @@ func validateCookieSameOrigin(r *http.Request, trusted TrustedProxyMatcher) bool
 	if r == nil {
 		return false
 	}
-	if len(r.Header.Values("Sec-Fetch-Site")) > 1 || len(r.Header.Values("Origin")) > 1 {
+	secFetchVals := r.Header.Values("Sec-Fetch-Site")
+	originVals := r.Header.Values("Origin")
+	refererVals := r.Header.Values("Referer")
+	csrfVals := r.Header.Values(CSRFHeaderName)
+	if len(secFetchVals) > 1 || len(originVals) > 1 || len(refererVals) > 1 || len(csrfVals) > 1 {
 		return false
 	}
+
 	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 
@@ -319,34 +338,45 @@ func matchesRequestOrigin(rawURL string, r *http.Request, strictOrigin bool, tru
 		reqScheme = "https"
 	}
 	reqHost := trusted.EffectiveHost(r)
-	wantHost, wantPort, ok := normalizeHostPort(reqScheme, reqHost)
+	wantHost, wantPort, ok := NormalizeHostPort(reqScheme, reqHost)
 	if !ok {
 		return false
 	}
 
+	if strictOrigin && strings.ContainsAny(rawURL, "?#%") {
+		return false
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.User != nil {
 		return false
 	}
-	if strictOrigin && (u.Path != "" || u.RawQuery != "" || u.Fragment != "") {
+	if strictOrigin && (u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "") {
 		return false
 	}
 	gotScheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if gotScheme != reqScheme {
 		return false
 	}
-	gotHost, gotPort, ok := normalizeHostPort(gotScheme, u.Host)
+	gotHost, gotPort, ok := NormalizeHostPort(gotScheme, u.Host)
 	if !ok {
 		return false
 	}
 	return gotHost == wantHost && gotPort == wantPort
 }
 
-func normalizeHostPort(scheme, hostport string) (host, port string, ok bool) {
-	hostport = strings.TrimSpace(hostport)
+// NormalizeHostPort validates and normalizes an HTTP/HTTPS host[:port] value,
+// enforcing lowercase hostname syntax, valid bracketed IPv6 literals, and
+// explicit numeric ports in [1, 65535].
+func NormalizeHostPort(scheme, hostport string) (host, port string, ok bool) {
 	if hostport == "" {
 		return "", "", false
 	}
+	for i := 0; i < len(hostport); i++ {
+		if hostport[i] <= 0x20 || hostport[i] >= 0x7f {
+			return "", "", false
+		}
+	}
+	hasPortDelimiter := false
 	if strings.HasPrefix(hostport, "[") {
 		if strings.HasSuffix(hostport, "]") {
 			host = hostport[1 : len(hostport)-1]
@@ -356,22 +386,43 @@ func normalizeHostPort(scheme, hostport string) (host, port string, ok bool) {
 			if err != nil {
 				return "", "", false
 			}
+			hasPortDelimiter = true
 		}
+		if strings.ContainsAny(host, "[]") {
+			return "", "", false
+		}
+		// Parse with netip.ParseAddr (without Unmap) so bracketed IPv4-mapped IPv6
+		// addresses like [::ffff:127.0.0.1] keep distinct IPv6 form rather than
+		// collapsing to bare IPv4 "127.0.0.1" (which browsers treat as cross-origin).
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", "", false
+		}
+		host = addr.String()
 	} else if strings.Contains(hostport, ":") {
 		var err error
 		host, port, err = net.SplitHostPort(hostport)
 		if err != nil {
 			return "", "", false
 		}
+		hasPortDelimiter = true
 	} else {
 		host = hostport
 	}
 
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" || strings.ContainsAny(host, " \t\r\n/") {
+	host = strings.ToLower(host)
+	if host == "" {
 		return "", "", false
 	}
-	port = strings.TrimSpace(port)
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '%' || c == '[' || c == ']' {
+			return "", "", false
+		}
+	}
+	if hasPortDelimiter && port == "" {
+		return "", "", false
+	}
 	if port == "" {
 		switch scheme {
 		case "https":
@@ -382,6 +433,14 @@ func normalizeHostPort(scheme, hostport string) (host, port string, ok bool) {
 			return "", "", false
 		}
 	} else {
+		if port[0] == '0' {
+			return "", "", false
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return "", "", false
+			}
+		}
 		n, err := strconv.Atoi(port)
 		if err != nil || n <= 0 || n > 65535 {
 			return "", "", false
@@ -432,6 +491,8 @@ func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (str
 		principal, err := a.Identity.ResolveToken(r.Context(), tok)
 		if err != nil {
 			switch {
+			case errors.Is(err, context.Canceled):
+				return
 			case errors.Is(err, identity.ErrDisabled):
 				WriteError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
 			case errors.Is(err, identity.ErrUnauthorized):
@@ -442,9 +503,10 @@ func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (str
 			return
 		}
 		// Keep third-party compatibility protocol tokens (e.g. Emby) isolated from
-		// native /api/v1 and /admin/v1 endpoints so Emby password auth cannot
-		// bypass Web Passkey enforcement or manage Passkey credentials.
-		if proto := strings.TrimSpace(principal.Protocol); proto != "" && !strings.EqualFold(proto, identity.DefaultProtocol) {
+		// native /api/v1 and /admin/v1 endpoints so Emby password auth (or any
+		// session missing an explicit native protocol) cannot bypass Web Passkey
+		// enforcement or manage Passkey credentials.
+		if !strings.EqualFold(strings.TrimSpace(principal.Protocol), identity.DefaultProtocol) {
 			WriteError(w, http.StatusUnauthorized, "unauthorized", "session protocol not allowed on native endpoints")
 			return
 		}

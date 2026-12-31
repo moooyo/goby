@@ -554,6 +554,7 @@ export interface AdminV1Operations {
     responses: {
       201: InitializeSetupResponse;
       409: ErrorEnvelope;
+      415: ErrorEnvelope;
     };
   };
   /** List configured media libraries */

@@ -104,18 +104,20 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	}, h.handleSetupStatus)
 
 	httpedge.HandleJSON(reg, httpedge.OpMeta{
-		OperationID:        "initializeSetup",
-		Method:             http.MethodPost,
-		Path:               "/admin/v1/setup/initialize",
-		Summary:            "Create the first administrator (and optional initial library) on a fresh instance",
-		Tags:               []string{"Setup"},
-		Auth:               httpedge.AuthPublic,
-		DecodeErrorMessage: "invalid setup payload",
-		RequestBody:        InitializeSetupRequest{},
-		SuccessStatus:      http.StatusCreated,
+		OperationID:            "initializeSetup",
+		Method:                 http.MethodPost,
+		Path:                   "/admin/v1/setup/initialize",
+		Summary:                "Create the first administrator (and optional initial library) on a fresh instance",
+		Tags:                   []string{"Setup"},
+		Auth:                   httpedge.AuthPublic,
+		RequireJSONContentType: true,
+		DecodeErrorMessage:     "invalid setup payload",
+		RequestBody:            InitializeSetupRequest{},
+		SuccessStatus:          http.StatusCreated,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusCreated, Body: InitializeSetupResponse{}},
 			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusUnsupportedMediaType, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleSetupInitialize)
 

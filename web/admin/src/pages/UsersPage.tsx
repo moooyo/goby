@@ -46,9 +46,10 @@ import type { PolicyDraft, UsersPaginationState, UsersSegment } from './users/us
 export interface UsersPageProps {
   client: AdminClient;
   currentUserId: number;
+  onSessionInvalidated: (notice?: string) => void;
 }
 
-export function UsersPage({ client, currentUserId }: UsersPageProps) {
+export function UsersPage({ client, currentUserId, onSessionInvalidated }: UsersPageProps) {
   const queryCache = useQueryCache();
   const { pushToast } = useToast();
 
@@ -72,6 +73,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const sessionsAbortRef = useRef<AbortController | null>(null);
   const passkeysReqSeqRef = useRef(0);
   const passkeysAbortRef = useRef<AbortController | null>(null);
+  const clearingPasskeysRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -206,17 +208,60 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     [queryCache, usersQueryKey],
   );
 
+  const loadUserPasskeys = useCallback(
+    async (userId: number) => {
+      if (clearingPasskeysRef.current) {
+        return;
+      }
+      passkeysAbortRef.current?.abort();
+      const controller = new AbortController();
+      passkeysAbortRef.current = controller;
+      const reqSeq = ++passkeysReqSeqRef.current;
+      setLoadingPasskeysUserId(userId);
+      setPasskeysErrorByUser((prev) => {
+        if (!(userId in prev)) return prev;
+        const next = { ...prev };
+        delete next[userId];
+        return next;
+      });
+      try {
+        const res = await client.listUserPasskeys(userId, controller.signal);
+        if (!mountedRef.current || reqSeq !== passkeysReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        setPasskeysByUser((prev) => ({ ...prev, [userId]: res.passkeys ?? [] }));
+      } catch (err: unknown) {
+        if (!mountedRef.current || reqSeq !== passkeysReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '加载 Passkey 状态失败。';
+        setPasskeysByUser((prev) => {
+          if (!(userId in prev)) return prev;
+          const next = { ...prev };
+          delete next[userId];
+          return next;
+        });
+        setPasskeysErrorByUser((prev) => ({ ...prev, [userId]: msg }));
+        pushToast('err', msg);
+      } finally {
+        if (mountedRef.current && reqSeq === passkeysReqSeqRef.current) {
+          setLoadingPasskeysUserId((prev) => (prev === userId ? null : prev));
+        }
+      }
+    },
+    [client, pushToast],
+  );
+
   const handleRefreshAll = useCallback(async () => {
     await Promise.all([usersQuery.refetch(), librariesQuery.refetch()]);
   }, [usersQuery.refetch, librariesQuery.refetch]);
 
-  const redirectToLoginCleanly = useCallback(() => {
-    client.clearSession();
-    queryCache.clear();
-    window.setTimeout(() => {
-      window.location.reload();
-    }, 650);
-  }, [client, queryCache]);
+  const redirectToLoginCleanly = useCallback(
+    (notice?: string) => {
+      onSessionInvalidated(notice);
+    },
+    [onSessionInvalidated],
+  );
 
   const loadUserSessions = useCallback(
     async (userId: number) => {
@@ -270,6 +315,10 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   }
 
   function handleOpenUserDetail(user: User) {
+    passkeysAbortRef.current?.abort();
+    passkeysAbortRef.current = null;
+    passkeysReqSeqRef.current += 1;
+    setLoadingPasskeysUserId(null);
     setEditingUser(user);
     setDrawerTab('permissions');
     setDrawerBanner(null);
@@ -281,55 +330,48 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     if (pendingConfirm !== null) {
       return;
     }
+    passkeysAbortRef.current?.abort();
+    passkeysAbortRef.current = null;
+    passkeysReqSeqRef.current += 1;
+    setLoadingPasskeysUserId(null);
     setEditingUser(null);
     setDrawerBanner(null);
     setPolicyDraft(null);
     setPolicyFormError(null);
   }, [pendingConfirm]);
 
-  const loadUserPasskeys = useCallback(
-    async (userId: number) => {
-      passkeysAbortRef.current?.abort();
-      const controller = new AbortController();
-      passkeysAbortRef.current = controller;
-      const reqSeq = ++passkeysReqSeqRef.current;
-      setLoadingPasskeysUserId(userId);
-      setPasskeysErrorByUser((prev) => {
-        if (!(userId in prev)) return prev;
-        const next = { ...prev };
-        delete next[userId];
-        return next;
-      });
-      try {
-        const res = await client.listUserPasskeys(userId, controller.signal);
-        if (!mountedRef.current || reqSeq !== passkeysReqSeqRef.current || controller.signal.aborted) {
-          return;
-        }
-        setPasskeysByUser((prev) => ({ ...prev, [userId]: res.passkeys ?? [] }));
-      } catch (err: unknown) {
-        if (!mountedRef.current || reqSeq !== passkeysReqSeqRef.current || controller.signal.aborted) {
-          return;
-        }
-        const msg = err instanceof Error ? err.message : '加载 Passkey 状态失败。';
-        setPasskeysErrorByUser((prev) => ({ ...prev, [userId]: msg }));
-        pushToast('err', msg);
-      } finally {
-        if (mountedRef.current && reqSeq === passkeysReqSeqRef.current) {
-          setLoadingPasskeysUserId((prev) => (prev === userId ? null : prev));
-        }
-      }
-    },
-    [client, pushToast],
-  );
+  const cancelInFlightPasskeysLoad = useCallback(() => {
+    passkeysAbortRef.current?.abort();
+    passkeysAbortRef.current = null;
+    passkeysReqSeqRef.current += 1;
+  }, []);
 
   async function executeClearUserPasskeys(targetUser: User) {
+    if (clearingPasskeysRef.current) return;
+    clearingPasskeysRef.current = true;
     setClearingPasskeys(true);
+    cancelInFlightPasskeysLoad();
+    setLoadingPasskeysUserId((prev) => (prev === targetUser.id ? null : prev));
     try {
       await client.clearUserPasskeys(targetUser.id);
+      if (targetUser.id === currentUserId) {
+        redirectToLoginCleanly('已清除当前管理员的全部 Passkey 并结束所有登录，请使用密码重新登录。');
+        return;
+      }
+      queryCache.invalidate('users');
       if (!mountedRef.current) return;
       setPendingConfirm(null);
       setPasskeysByUser((prev) => ({ ...prev, [targetUser.id]: [] }));
-      const msg = `已清除「${targetUser.username}」的全部 Passkey，该账户网页端现已恢复密码登录。`;
+      setPasskeysErrorByUser((prev) => {
+        if (!(targetUser.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetUser.id];
+        return next;
+      });
+      setSessionsByUser((prev) =>
+        targetUser.id in prev ? { ...prev, [targetUser.id]: [] } : prev,
+      );
+      const msg = `已清除「${targetUser.username}」的全部 Passkey 并强制退出其已登录设备，该账户网页端现已恢复密码登录。`;
       pushToast('ok', msg);
       if (editingUserRef.current?.id === targetUser.id) {
         setDrawerBanner({ tone: 'ok', text: msg });
@@ -340,6 +382,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       const msg = err instanceof Error ? err.message : '清除 Passkey 失败。';
       pushToast('err', msg);
     } finally {
+      clearingPasskeysRef.current = false;
       if (mountedRef.current) {
         setClearingPasskeys(false);
       }
@@ -351,7 +394,9 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     if (nextTab === 'sessions' && editingUser && !(editingUser.id in sessionsByUser)) {
       void loadUserSessions(editingUser.id);
     }
-    if (nextTab === 'password' && editingUser && !(editingUser.id in passkeysByUser)) {
+    // Always fetch fresh Passkey state when entering Tab 4 so newly enrolled
+    // credentials or clone_warning lockouts are never hidden by stale cache.
+    if (nextTab === 'password' && editingUser) {
       void loadUserPasskeys(editingUser.id);
     }
   }
@@ -494,10 +539,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         targetUser.role === 'admin' &&
         updated.role !== 'admin'
       ) {
-        if (mountedRef.current) {
-          pushToast('warn', `已将「${updated.username}」改为普通用户，正在退出管理端…`);
-        }
-        redirectToLoginCleanly();
+        redirectToLoginCleanly(`已将「${updated.username}」改为普通用户，请使用管理员账户重新登录。`);
         return;
       }
 
@@ -684,12 +726,12 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     setRevokingSessionId(session.id);
     try {
       await client.revokeSession(session.id);
-      setPendingConfirm(null);
       if (currentSessionId !== null && session.id === currentSessionId) {
-        pushToast('warn', '已退出当前管理端会话，正在返回登录页…');
-        redirectToLoginCleanly();
+        redirectToLoginCleanly('已退出当前管理端会话，请重新登录。');
         return;
       }
+      if (!mountedRef.current) return;
+      setPendingConfirm(null);
       setSessionsByUser((prev) => ({
         ...prev,
         [user.id]: (prev[user.id] ?? []).filter((s) => s.id !== session.id),
@@ -698,11 +740,14 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       setDrawerBanner({ tone: 'ok', text: msg });
       pushToast('ok', msg);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : '退出登录失败。';
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
-      setRevokingSessionId(null);
+      if (mountedRef.current) {
+        setRevokingSessionId(null);
+      }
     }
   }
 
@@ -716,13 +761,18 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
 
     try {
       for (const session of ordered) {
+        if (!mountedRef.current) {
+          break;
+        }
         try {
           await client.revokeSession(session.id);
           revokedCount += 1;
-          setSessionsByUser((prev) => ({
-            ...prev,
-            [user.id]: (prev[user.id] ?? []).filter((s) => s.id !== session.id),
-          }));
+          if (mountedRef.current) {
+            setSessionsByUser((prev) => ({
+              ...prev,
+              [user.id]: (prev[user.id] ?? []).filter((s) => s.id !== session.id),
+            }));
+          }
           if (currentSessionId !== null && session.id === currentSessionId) {
             revokedCurrent = true;
           }
@@ -732,10 +782,10 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       }
 
       if (revokedCurrent) {
-        pushToast('warn', '已退出全部登录设备，正在返回登录页…');
-        redirectToLoginCleanly();
+        redirectToLoginCleanly('已退出全部登录设备，请重新登录。');
         return;
       }
+      if (!mountedRef.current) return;
 
       if (failedCount > 0) {
         const msg = `已退出 ${revokedCount} 个登录设备，另有 ${failedCount} 个未能注销。`;
@@ -747,7 +797,9 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         pushToast('ok', msg);
       }
     } finally {
-      setRevokingAllSessions(false);
+      if (mountedRef.current) {
+        setRevokingAllSessions(false);
+      }
     }
   }
 
@@ -755,13 +807,13 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     setRevokingManualSession(true);
     try {
       await client.revokeSession(sessionId);
-      setManualRevokeResetNonce((n) => n + 1);
-      setPendingConfirm(null);
       if (currentSessionId !== null && sessionId === currentSessionId) {
-        pushToast('warn', '已注销当前管理端会话，正在返回登录页…');
-        redirectToLoginCleanly();
+        redirectToLoginCleanly('已注销当前管理端会话，请重新登录。');
         return;
       }
+      if (!mountedRef.current) return;
+      setManualRevokeResetNonce((n) => n + 1);
+      setPendingConfirm(null);
       setSessionsByUser((prev) => {
         const next: Record<number, UserSessionSummary[]> = {};
         for (const [uid, list] of Object.entries(prev)) {
@@ -773,11 +825,14 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       setDrawerBanner({ tone: 'ok', text: msg });
       pushToast('ok', msg);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : '注销会话失败。';
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
-      setRevokingManualSession(false);
+      if (mountedRef.current) {
+        setRevokingManualSession(false);
+      }
     }
   }
 
@@ -785,12 +840,21 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     setResettingPassword(true);
     try {
       await client.resetUserPassword(targetUser.id, password);
-      setPendingConfirm(null);
       if (targetUser.id === currentUserId) {
-        pushToast('warn', '已重置当前管理员密码，所有登录已失效，请使用新密码重新登录。');
-        redirectToLoginCleanly();
+        const passkeysLoaded =
+          targetUser.id in passkeysByUser && !(targetUser.id in passkeysErrorByUser);
+        const hasOwnPasskeys = passkeysLoaded && (passkeysByUser[targetUser.id]?.length ?? 0) > 0;
+        const notice = hasOwnPasskeys
+          ? '已重置当前管理员密码，所有登录已失效；网页端仍需使用 Passkey 登录（Emby 客户端可使用新密码）。'
+          : passkeysLoaded
+            ? '已重置当前管理员密码，所有登录已失效，请使用新密码重新登录。'
+            : '已重置当前管理员密码，所有登录已失效；如已绑定 Passkey，网页端仍需使用 Passkey 登录，否则请使用新密码重新登录。';
+        redirectToLoginCleanly(notice);
         return;
       }
+      queryCache.invalidate('users');
+      if (!mountedRef.current) return;
+      setPendingConfirm(null);
       setSessionsByUser((prev) =>
         targetUser.id in prev ? { ...prev, [targetUser.id]: [] } : prev,
       );
@@ -798,24 +862,35 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       const msg = `已重置「${targetUser.username}」的密码，其全部已登录设备已强制退出。`;
       setDrawerBanner({ tone: 'ok', text: msg });
       pushToast('ok', msg);
-      queryCache.invalidate('users');
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : '重置密码失败。';
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
-      setResettingPassword(false);
+      if (mountedRef.current) {
+        setResettingPassword(false);
+      }
     }
   }
 
   function handleSubmitResetPassword(targetUser: User, password: string) {
+    const passkeysLoaded =
+      targetUser.id in passkeysByUser && !(targetUser.id in passkeysErrorByUser);
+    const targetHasPasskeys = passkeysLoaded && (passkeysByUser[targetUser.id]?.length ?? 0) > 0;
+
     if (targetUser.id === currentUserId) {
       setPendingConfirm({
         title: '重置当前管理员密码？',
         description: (
           <>
             重置当前账户 <strong translate="no">{targetUser.username}</strong>{' '}
-            的密码会立即结束你的全部登录设备（包括当前浏览器管理端会话），之后需要使用新密码重新登录。
+            的密码会立即结束你的全部登录设备（包括当前浏览器管理端会话）
+            {targetHasPasskeys
+              ? '。由于当前账户已绑定 Passkey，退出后网页端仍需使用 Passkey 登录（除非先清除 Passkey），Emby 客户端可使用新密码登录。'
+              : passkeysLoaded
+                ? '，之后需要使用新密码重新登录。'
+                : '。如果该账户已绑定 Passkey，退出后网页端仍需使用 Passkey 登录，否则请使用新密码重新登录。'}
           </>
         ),
         confirmLabel: '确认重置并退出',
@@ -831,7 +906,12 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       description: (
         <>
           重置后，<strong translate="no">{targetUser.username}</strong>{' '}
-          的所有已登录设备将被强制退出，需要使用新密码重新登录。
+          的所有已登录设备将被强制退出
+          {targetHasPasskeys
+            ? '。该账户已绑定 Passkey，网页端仍需使用 Passkey 登录（除非清除 Passkey），Emby 客户端可使用新密码登录。'
+            : passkeysLoaded
+              ? '，需要使用新密码重新登录。'
+              : '。如该账户已绑定 Passkey，网页端仍需使用 Passkey 登录，否则使用新密码重新登录。'}
         </>
       ),
       confirmLabel: '确认重置密码',
@@ -1073,21 +1153,24 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         loadingPasskeys={Boolean(editingUser && loadingPasskeysUserId === editingUser.id)}
         clearingPasskeys={clearingPasskeys}
         onRefreshPasskeys={(uid) => void loadUserPasskeys(uid)}
-        onRequestClearPasskeys={(user, userPasskeys) =>
+        onRequestClearPasskeys={(user, userPasskeys) => {
+          const isSelf = user.id === currentUserId;
           setPendingConfirm({
-            title: `清除「${user.username}」的全部 Passkey？`,
+            title: isSelf ? '清除当前管理员的全部 Passkey？' : `清除「${user.username}」的全部 Passkey？`,
             description: (
               <>
                 将删除 <strong translate="no">{user.username}</strong> 已绑定的全部{' '}
-                <strong>{userPasskeys.length}</strong> 个 Passkey。清除后，该账户网页端将恢复使用密码登录。
+                <strong>{userPasskeys.length}</strong>{' '}
+                个 Passkey，并立即结束该账户的全部已登录设备（使既有播放凭据失效）。清除后，该账户网页端将恢复使用密码登录。
+                {isSelf && ' 这会同时退出当前管理端会话，之后需要使用密码重新登录。'}
               </>
             ),
-            confirmLabel: '确认清除 Passkey',
+            confirmLabel: isSelf ? '确认清除并退出' : '确认清除 Passkey',
             cancelLabel: '取消',
             variant: 'danger',
             onConfirm: () => void executeClearUserPasskeys(user),
-          })
-        }
+          });
+        }}
         resettingPassword={resettingPassword}
         passwordResetNonce={passwordResetNonce}
         onSubmitResetPassword={handleSubmitResetPassword}

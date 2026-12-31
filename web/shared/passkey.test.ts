@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
 
 import {
   base64UrlToUint8Array,
   isPasskeyAlreadyRegisteredError,
   isPasskeyCancelledError,
   isPasskeyUnsupportedError,
+  isWebAuthnDomainHostname,
   prepareCreationOptions,
   prepareRequestOptions,
   serializeAssertionCredential,
@@ -20,6 +22,7 @@ test('base64url round-trips binary payloads without padding', () => {
   assert.equal(encoded.includes('/'), false);
   assert.equal(encoded.includes('='), false);
   assert.deepEqual(base64UrlToUint8Array(encoded), bytes);
+  assert.deepEqual(base64UrlToUint8Array(' AQID= '), new Uint8Array([1, 2, 3]));
 });
 
 test('prepareCreationOptions decodes challenge, user.id, and excludeCredentials', () => {
@@ -66,6 +69,30 @@ test('prepareRequestOptions decodes challenge and allowCredentials', () => {
 
   assert.deepEqual(new Uint8Array(opts.challenge as Uint8Array), challengeBytes);
   assert.deepEqual(new Uint8Array(opts.allowCredentials![0]!.id as Uint8Array), allowBytes);
+
+  const nullAllow = prepareRequestOptions({
+    publicKey: {
+      challenge: uint8ArrayToBase64Url(challengeBytes),
+      rpId: 'emby.example.com',
+      allowCredentials: null,
+    },
+  });
+  assert.equal('allowCredentials' in nullAllow, false);
+
+  const nullExclude = prepareCreationOptions({
+    publicKey: {
+      rp: { name: 'Goby', id: 'emby.example.com' },
+      challenge: uint8ArrayToBase64Url(challengeBytes),
+      user: {
+        id: uint8ArrayToBase64Url(new Uint8Array([1, 2, 3, 4])),
+        name: 'admin',
+        displayName: 'admin',
+      },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      excludeCredentials: null,
+    },
+  });
+  assert.equal('excludeCredentials' in nullExclude, false);
 });
 
 test('serializeCreationCredential and serializeAssertionCredential emit base64url JSON', () => {
@@ -127,4 +154,26 @@ test('isPasskeyCancelledError, isPasskeyAlreadyRegisteredError, and isPasskeyUns
   assert.equal(isPasskeyAlreadyRegisteredError(other), false);
   assert.equal(isPasskeyUnsupportedError(unsupported), true);
   assert.equal(isPasskeyUnsupportedError(other), false);
+});
+
+test('isWebAuthnDomainHostname accepts domains and localhost while rejecting IP literals and invalid labels', () => {
+  assert.equal(isWebAuthnDomainHostname('emby.zshrc.dev'), true);
+  assert.equal(isWebAuthnDomainHostname('localhost'), true);
+  assert.equal(isWebAuthnDomainHostname('127.0.0.1'), false);
+  assert.equal(isWebAuthnDomainHostname('127.1'), false);
+  assert.equal(isWebAuthnDomainHostname('127.0x1'), false);
+  assert.equal(isWebAuthnDomainHostname('0x7f.0.0.1'), false);
+  assert.equal(isWebAuthnDomainHostname('192.168.1.50'), false);
+  assert.equal(isWebAuthnDomainHostname('[::1]'), false);
+  assert.equal(isWebAuthnDomainHostname('::1'), false);
+  assert.equal(isWebAuthnDomainHostname('goby'), false);
+  assert.equal(isWebAuthnDomainHostname('nas'), false);
+  assert.equal(isWebAuthnDomainHostname('emby.zshrc.dev.'), false);
+  assert.equal(isWebAuthnDomainHostname('.emby.zshrc.dev'), false);
+  assert.equal(isWebAuthnDomainHostname(''), false);
+});
+
+test('uint8ArrayToBase64Url handles cross-realm ArrayBuffer values', () => {
+  const crossRealmBuf = vm.runInNewContext('new Uint8Array([1, 2, 3, 255]).buffer') as ArrayBuffer;
+  assert.equal(uint8ArrayToBase64Url(crossRealmBuf), 'AQID_w');
 });

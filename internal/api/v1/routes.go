@@ -79,43 +79,49 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Path:               "/api/v1/auth/login",
 		Summary:            "Authenticate user and issue a protocol-neutral Bearer token",
 		Tags:               []string{"Auth"},
-		Auth:               httpedge.AuthPublic,
-		DecodeErrorMessage: "invalid login payload",
-		RequestBody:        LoginRequest{},
+		Auth:                   httpedge.AuthPublic,
+		DecodeErrorMessage:     "invalid login payload",
+		RequestBody:            LoginRequest{},
+		RequireJSONContentType: true,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: LoginResponse{}},
 			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusUnsupportedMediaType, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleLogin)
 
 	httpedge.HandleJSON(reg, httpedge.OpMeta{
-		OperationID:         "beginPasskeyLogin",
-		Method:              http.MethodPost,
-		Path:                "/api/v1/auth/passkeys/login/begin",
-		Summary:             "Start a passwordless WebAuthn Passkey login ceremony",
-		Tags:                []string{"Auth"},
-		Auth:                httpedge.AuthPublic,
-		RequestBody:         BeginPasskeyLoginRequest{},
-		RequestBodyOptional: true,
+		OperationID:            "beginPasskeyLogin",
+		Method:                 http.MethodPost,
+		Path:                   "/api/v1/auth/passkeys/login/begin",
+		Summary:                "Start a passwordless WebAuthn Passkey login ceremony",
+		Tags:                   []string{"Auth"},
+		Auth:                   httpedge.AuthPublic,
+		DecodeErrorMessage:     "invalid passkey login begin payload",
+		RequestBody:            BeginPasskeyLoginRequest{},
+		RequireJSONContentType: true,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: PasskeyChallengeResponse{}},
+			{Status: http.StatusUnsupportedMediaType, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleBeginPasskeyLogin)
 
 	httpedge.HandleJSON(reg, httpedge.OpMeta{
-		OperationID:        "finishPasskeyLogin",
-		Method:             http.MethodPost,
-		Path:               "/api/v1/auth/passkeys/login/finish",
-		Summary:            "Verify a WebAuthn Passkey assertion and issue a native session",
-		Tags:               []string{"Auth"},
-		Auth:               httpedge.AuthPublic,
-		DecodeErrorMessage: "invalid passkey login payload",
-		RequestBody:        FinishPasskeyLoginRequest{},
+		OperationID:            "finishPasskeyLogin",
+		Method:                 http.MethodPost,
+		Path:                   "/api/v1/auth/passkeys/login/finish",
+		Summary:                "Verify a WebAuthn Passkey assertion and issue a native session",
+		Tags:                   []string{"Auth"},
+		Auth:                   httpedge.AuthPublic,
+		DecodeErrorMessage:     "invalid passkey login payload",
+		RequestBody:            FinishPasskeyLoginRequest{},
+		RequireJSONContentType: true,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: LoginResponse{}},
 			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusUnsupportedMediaType, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleFinishPasskeyLogin)
 
@@ -130,33 +136,38 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	}, h.handleListOwnPasskeys)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
-		OperationID:         "beginPasskeyRegistration",
-		Method:              http.MethodPost,
-		Path:                "/api/v1/auth/me/passkeys/register/begin",
-		Summary:             "Start a WebAuthn Passkey registration ceremony for the authenticated user",
-		Tags:                []string{"Auth"},
-		Auth:                httpedge.AuthBearer,
-		RequestBody:         BeginPasskeyRegistrationRequest{},
-		RequestBodyOptional: true,
+		OperationID:            "beginPasskeyRegistration",
+		Method:                 http.MethodPost,
+		Path:                   "/api/v1/auth/me/passkeys/register/begin",
+		Summary:                "Start a WebAuthn Passkey registration ceremony for the authenticated user",
+		Tags:                   []string{"Auth"},
+		Auth:                   httpedge.AuthBearer,
+		DecodeErrorMessage:     "invalid passkey registration begin payload",
+		RequestBody:            BeginPasskeyRegistrationRequest{},
+		RequestBodyOptional:    true,
+		RequireJSONContentType: true,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: PasskeyChallengeResponse{}},
+			{Status: http.StatusUnsupportedMediaType, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleBeginPasskeyRegistration)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
-		OperationID:        "finishPasskeyRegistration",
-		Method:             http.MethodPost,
-		Path:               "/api/v1/auth/me/passkeys/register/finish",
-		Summary:            "Verify and persist a newly bound WebAuthn Passkey",
-		Tags:               []string{"Auth"},
-		Auth:               httpedge.AuthBearer,
-		DecodeErrorMessage: "invalid passkey registration payload",
-		RequestBody:        FinishPasskeyRegistrationRequest{},
-		SuccessStatus:      http.StatusCreated,
+		OperationID:            "finishPasskeyRegistration",
+		Method:                 http.MethodPost,
+		Path:                   "/api/v1/auth/me/passkeys/register/finish",
+		Summary:                "Verify and persist a newly bound WebAuthn Passkey",
+		Tags:                   []string{"Auth"},
+		Auth:                   httpedge.AuthBearer,
+		DecodeErrorMessage:     "invalid passkey registration payload",
+		RequestBody:            FinishPasskeyRegistrationRequest{},
+		RequireJSONContentType: true,
+		SuccessStatus:          http.StatusCreated,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusCreated, Body: identity.PasskeySummary{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusUnsupportedMediaType, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleFinishPasskeyRegistration)
 
@@ -223,7 +234,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Auth:               httpedge.AuthBearer,
 		DecodeErrorMessage: "invalid preferences payload",
 		RequestBody:        UpdatePreferencesRequest{},
-		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MeResponse{}}},
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusOK, Body: MeResponse{}},
+		},
 	}, h.handleUpdateOwnPreferences)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{

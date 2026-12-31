@@ -461,7 +461,7 @@ func (r *PGRepository) UpdateUserUIPrefs(ctx context.Context, userID int64, uiPr
 	row := r.pool.QueryRow(ctx, `
 		UPDATE users u
 		SET ui_prefs = $2, updated_at = $3
-		WHERE u.id = $1
+		WHERE u.id = $1 AND NOT u.disabled
 		RETURNING
 			u.id, u.username, u.password_hash, u.role, u.disabled,
 			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
@@ -477,7 +477,84 @@ func (r *PGRepository) UpdateUserUIPrefs(ctx context.Context, userID int64, uiPr
 		uiPrefsJSON,
 		now.UTC(),
 	)
-	return scanUserWithLibraries(row)
+	updated, err := scanUserWithLibraries(row)
+	if errors.Is(err, ErrNotFound) {
+		var disabled bool
+		if qErr := r.pool.QueryRow(ctx, `SELECT disabled FROM users WHERE id = $1`, userID).Scan(&disabled); qErr == nil && disabled {
+			return User{}, ErrDisabled
+		}
+	}
+	return updated, err
+}
+
+// UpdateOwnUIPrefs atomically verifies user existence, NOT disabled, and
+// callerSessionID liveness (when > 0) before merging and persisting ui_prefs.
+func (r *PGRepository) UpdateOwnUIPrefs(
+	ctx context.Context,
+	userID int64,
+	callerSessionID int64,
+	patch map[string]any,
+	now time.Time,
+) (User, error) {
+	if r == nil || r.pool == nil {
+		return User{}, errors.New("identity: nil pg pool")
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return User{}, err
+	}
+	committed := false
+	defer rollbackTx(tx, &committed)
+
+	nowUTC := now.UTC()
+	if err := verifyCallerAuthInTx(ctx, tx, userID, PasskeyCallerAuth{SessionID: callerSessionID}, nowUTC); err != nil {
+		return User{}, err
+	}
+
+	var existingRaw []byte
+	if err := tx.QueryRow(ctx, `SELECT ui_prefs FROM users WHERE id = $1`, userID).Scan(&existingRaw); err != nil {
+		return User{}, mapPGError(err)
+	}
+	existing, err := unmarshalUIPrefs(existingRaw)
+	if err != nil {
+		return User{}, err
+	}
+	merged, err := mergeAndValidateUIPrefs(existing, patch)
+	if err != nil {
+		return User{}, err
+	}
+	uiPrefsJSON, err := marshalUIPrefs(merged)
+	if err != nil {
+		return User{}, err
+	}
+
+	updated, err := scanUserWithLibraries(tx.QueryRow(ctx, `
+		UPDATE users u
+		SET ui_prefs = $2, updated_at = $3
+		WHERE u.id = $1 AND NOT u.disabled
+		RETURNING
+			u.id, u.username, u.password_hash, u.role, u.disabled,
+			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
+			u.max_active_sessions, u.allow_transcode, u.allow_download,
+			u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
+			ARRAY(
+				SELECT g.library_id
+				FROM user_library_grants g
+				WHERE g.user_id = u.id
+				ORDER BY g.library_id
+			)`,
+		userID,
+		uiPrefsJSON,
+		nowUTC,
+	))
+	if err != nil {
+		return User{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return User{}, mapPGError(err)
+	}
+	committed = true
+	return updated, nil
 }
 
 func (r *PGRepository) SetLibraryGrants(ctx context.Context, userID int64, libraryIDs []int64, now time.Time) (User, error) {
@@ -493,7 +570,8 @@ func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, pas
 	if err != nil {
 		return UserAuthState{}, nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	committed := false
+	defer rollbackTx(tx, &committed)
 
 	nowUTC := now.UTC()
 	var st UserAuthState
@@ -508,11 +586,21 @@ func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, pas
 		return UserAuthState{}, nil, mapPGError(err)
 	}
 
+	// Lock active auth_sessions rows in deterministic ascending id order matching
+	// TouchSessionsBatch so concurrent session touches cannot deadlock (40P01).
 	rows, err := tx.Query(ctx, `
-		UPDATE auth_sessions
+		WITH locked AS (
+			SELECT id
+			FROM auth_sessions
+			WHERE user_id = $1 AND revoked_at IS NULL
+			ORDER BY id ASC
+			FOR UPDATE
+		)
+		UPDATE auth_sessions s
 		SET revoked_at = $2
-		WHERE user_id = $1 AND revoked_at IS NULL
-		RETURNING id`,
+		FROM locked
+		WHERE s.id = locked.id
+		RETURNING s.id`,
 		userID, nowUTC,
 	)
 	if err != nil {
@@ -536,15 +624,18 @@ func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, pas
 	if err := tx.Commit(ctx); err != nil {
 		return UserAuthState{}, nil, mapPGError(err)
 	}
+	committed = true
 	return st, revokedIDs, nil
 }
 
-// UpdatePasswordAndCreateSession atomically updates password_hash (bumping auth_gen),
-// revokes all prior active sessions for userID, and inserts the replacement session
-// in a single PostgreSQL transaction gated on NOT disabled AND auth_gen = expectedAuthGen.
+// UpdatePasswordAndCreateSession atomically verifies caller session/auth state,
+// updates password_hash (bumping auth_gen), revokes all prior active sessions
+// for userID, and inserts the replacement session in a single PostgreSQL
+// transaction using canonical lock order (users -> auth_sessions ORDER BY id ASC).
 func (r *PGRepository) UpdatePasswordAndCreateSession(
 	ctx context.Context,
 	userID int64,
+	callerSessionID int64,
 	expectedAuthGen int64,
 	passwordHash string,
 	session Session,
@@ -558,93 +649,106 @@ func (r *PGRepository) UpdatePasswordAndCreateSession(
 	if err != nil {
 		return User{}, Session{}, nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	committed := false
+	defer rollbackTx(tx, &committed)
 
 	nowUTC := now.UTC()
-	var updated User
-	if expectedAuthGen > 0 {
-		updated, err = scanUserWithLibraries(tx.QueryRow(ctx, `
-			UPDATE users u
-			SET password_hash = $2, auth_gen = u.auth_gen + 1, updated_at = $3
-			WHERE u.id = $1 AND NOT u.disabled AND u.auth_gen = $4
-			RETURNING
-				u.id, u.username, u.password_hash, u.role, u.disabled,
-				u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
-				u.max_active_sessions, u.allow_transcode, u.allow_download,
-				u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
-				ARRAY(
-					SELECT g.library_id
-					FROM user_library_grants g
-					WHERE g.user_id = u.id
-					ORDER BY g.library_id
-				)`,
-			userID, passwordHash, nowUTC, expectedAuthGen,
-		))
-		if errors.Is(err, ErrNotFound) {
-			var disabled bool
-			qErr := tx.QueryRow(ctx, `SELECT disabled FROM users WHERE id = $1`, userID).Scan(&disabled)
-			if errors.Is(qErr, pgx.ErrNoRows) {
-				return User{}, Session{}, nil, ErrNotFound
-			}
-			if qErr == nil && disabled {
-				return User{}, Session{}, nil, ErrDisabled
-			}
-			return User{}, Session{}, nil, ErrUnauthorized
+	var (
+		disabled bool
+		authGen  int64
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT disabled, auth_gen
+		FROM users
+		WHERE id = $1
+		FOR UPDATE`,
+		userID,
+	).Scan(&disabled, &authGen); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) && (callerSessionID > 0 || expectedAuthGen > 0) {
+			return User{}, Session{}, nil, ErrSessionRevoked
 		}
-	} else {
-		updated, err = scanUserWithLibraries(tx.QueryRow(ctx, `
-			UPDATE users u
-			SET password_hash = $2, auth_gen = u.auth_gen + 1, updated_at = $3
-			WHERE u.id = $1 AND NOT u.disabled
-			RETURNING
-				u.id, u.username, u.password_hash, u.role, u.disabled,
-				u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
-				u.max_active_sessions, u.allow_transcode, u.allow_download,
-				u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
-				ARRAY(
-					SELECT g.library_id
-					FROM user_library_grants g
-					WHERE g.user_id = u.id
-					ORDER BY g.library_id
-				)`,
-			userID, passwordHash, nowUTC,
-		))
-		if errors.Is(err, ErrNotFound) {
-			var disabled bool
-			if qErr := tx.QueryRow(ctx, `SELECT disabled FROM users WHERE id = $1`, userID).Scan(&disabled); qErr == nil && disabled {
-				return User{}, Session{}, nil, ErrDisabled
-			}
-			return User{}, Session{}, nil, ErrNotFound
-		}
+		return User{}, Session{}, nil, mapPGError(err)
 	}
-	if err != nil {
-		return User{}, Session{}, nil, err
+	if disabled {
+		return User{}, Session{}, nil, ErrDisabled
+	}
+	if callerSessionID <= 0 && expectedAuthGen > 0 && authGen != expectedAuthGen {
+		return User{}, Session{}, nil, ErrSessionRevoked
 	}
 
+	// Lock all non-revoked auth_sessions rows in deterministic ascending id order
+	// (matching TouchSessionsBatch) to verify callerSessionID liveness and revoke
+	// every active session without risking 40P01 deadlocks.
 	rows, err := tx.Query(ctx, `
-		UPDATE auth_sessions
-		SET revoked_at = $2
+		SELECT id, expires_at
+		FROM auth_sessions
 		WHERE user_id = $1 AND revoked_at IS NULL
-		RETURNING id`,
-		userID, nowUTC,
+		ORDER BY id ASC
+		FOR UPDATE`,
+		userID,
 	)
 	if err != nil {
 		return User{}, Session{}, nil, mapPGError(err)
 	}
-	var revokedIDs []int64
+	var (
+		revokedIDs  []int64
+		callerAlive bool
+	)
 	for rows.Next() {
-		var sid int64
-		if err := rows.Scan(&sid); err != nil {
+		var (
+			sid       int64
+			expiresAt time.Time
+		)
+		if err := rows.Scan(&sid, &expiresAt); err != nil {
 			rows.Close()
 			return User{}, Session{}, nil, err
 		}
 		revokedIDs = append(revokedIDs, sid)
+		if callerSessionID > 0 && sid == callerSessionID && expiresAt.After(nowUTC) {
+			callerAlive = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return User{}, Session{}, nil, err
 	}
 	rows.Close()
+
+	if callerSessionID > 0 && !callerAlive {
+		return User{}, Session{}, nil, ErrSessionRevoked
+	}
+
+	updated, err := scanUserWithLibraries(tx.QueryRow(ctx, `
+		UPDATE users u
+		SET password_hash = $2, auth_gen = u.auth_gen + 1, updated_at = $3
+		WHERE u.id = $1 AND NOT u.disabled
+		RETURNING
+			u.id, u.username, u.password_hash, u.role, u.disabled,
+			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
+			u.max_active_sessions, u.allow_transcode, u.allow_download,
+			u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
+			ARRAY(
+				SELECT g.library_id
+				FROM user_library_grants g
+				WHERE g.user_id = u.id
+				ORDER BY g.library_id
+			)`,
+		userID, passwordHash, nowUTC,
+	))
+	if err != nil {
+		return User{}, Session{}, nil, err
+	}
+
+	if len(revokedIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE auth_sessions
+			SET revoked_at = $2
+			WHERE id = ANY($1::bigint[])`,
+			revokedIDs, nowUTC,
+		); err != nil {
+			return User{}, Session{}, nil, mapPGError(err)
+		}
+	}
 
 	outSess := session.Clone()
 	outSess.UserID = userID
@@ -670,6 +774,7 @@ func (r *PGRepository) UpdatePasswordAndCreateSession(
 	if err := tx.Commit(ctx); err != nil {
 		return User{}, Session{}, nil, mapPGError(err)
 	}
+	committed = true
 	return updated, outSess, revokedIDs, nil
 }
 
@@ -742,6 +847,84 @@ func (r *PGRepository) CreateSession(ctx context.Context, session Session, token
 		return Session{}, errors.New("identity: nil pg pool")
 	}
 	out := session.Clone()
+	if out.RequireNoPasskeys || out.RequireAdmin {
+		// Serialize native password / admin-scoped session creation against
+		// CreatePasskey and role demotions via users FOR SHARE inside an explicit
+		// transaction so READ COMMITTED observes concurrent Passkey or role changes
+		// before minting a session.
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			return Session{}, mapPGError(err)
+		}
+		committed := false
+		defer rollbackTx(tx, &committed)
+
+		var (
+			disabled bool
+			authGen  int64
+			role     string
+		)
+		if err := tx.QueryRow(ctx, `
+			SELECT disabled, auth_gen, role
+			FROM users
+			WHERE id = $1
+			FOR SHARE`,
+			out.UserID,
+		).Scan(&disabled, &authGen, &role); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Session{}, ErrUnauthorized
+			}
+			return Session{}, mapPGError(err)
+		}
+		if disabled {
+			return Session{}, ErrDisabled
+		}
+		if out.RequireAdmin && Role(role) != RoleAdmin {
+			return Session{}, ErrAdminRequired
+		}
+		if out.ExpectedAuthGen > 0 && authGen != out.ExpectedAuthGen {
+			return Session{}, ErrUnauthorized
+		}
+
+		if out.RequireNoPasskeys {
+			var hasPasskeys bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM user_passkeys WHERE user_id = $1
+				)`,
+				out.UserID,
+			).Scan(&hasPasskeys); err != nil {
+				return Session{}, mapPGError(err)
+			}
+			if hasPasskeys {
+				return Session{}, ErrPasskeyRequired
+			}
+		}
+
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO auth_sessions (
+				user_id, client_name, device_id, token_hash,
+				protocol, expires_at, last_seen_at, created_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			RETURNING id, created_at`,
+			out.UserID,
+			out.ClientName,
+			out.DeviceID,
+			tokenHash,
+			out.Protocol,
+			out.ExpiresAt.UTC(),
+			out.LastSeenAt.UTC(),
+			out.CreatedAt.UTC(),
+		).Scan(&out.ID, &out.CreatedAt); err != nil {
+			return Session{}, mapPGError(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Session{}, mapPGError(err)
+		}
+		committed = true
+		return out, nil
+	}
+
 	var err error
 	if out.ExpectedAuthGen > 0 {
 		err = r.pool.QueryRow(ctx, `
@@ -1168,9 +1351,135 @@ func maxInt64(a, b int64) int64 {
 	return b
 }
 
+// RevokeOwnSession atomically verifies that userID exists, is not disabled,
+// callerSessionID (when > 0) is active, and targetSessionID belongs to userID
+// before marking targetSessionID revoked.
+func (r *PGRepository) RevokeOwnSession(
+	ctx context.Context,
+	userID int64,
+	callerSessionID int64,
+	targetSessionID int64,
+	now time.Time,
+) error {
+	if r == nil || r.pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer rollbackTx(tx, &committed)
+
+	nowUTC := now.UTC()
+	var disabled bool
+	if err := tx.QueryRow(ctx, `
+		SELECT disabled
+		FROM users
+		WHERE id = $1
+		FOR UPDATE`,
+		userID,
+	).Scan(&disabled); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSessionRevoked
+		}
+		return mapPGError(err)
+	}
+	if disabled {
+		return ErrDisabled
+	}
+
+	// Lock involved auth_sessions rows in ascending id order matching TouchSessionsBatch.
+	ids := []int64{targetSessionID}
+	if callerSessionID > 0 && callerSessionID != targetSessionID {
+		ids = append(ids, callerSessionID)
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT id, revoked_at, expires_at
+		FROM auth_sessions
+		WHERE user_id = $1 AND id = ANY($2::bigint[])
+		ORDER BY id ASC
+		FOR UPDATE`,
+		userID, ids,
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	var (
+		callerAlive = callerSessionID <= 0
+		targetFound bool
+	)
+	for rows.Next() {
+		var (
+			sid       int64
+			revokedAt *time.Time
+			expiresAt time.Time
+		)
+		if err := rows.Scan(&sid, &revokedAt, &expiresAt); err != nil {
+			rows.Close()
+			return err
+		}
+		if callerSessionID > 0 && sid == callerSessionID && revokedAt == nil && expiresAt.After(nowUTC) {
+			callerAlive = true
+		}
+		if sid == targetSessionID && revokedAt == nil && expiresAt.After(nowUTC) {
+			targetFound = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if !callerAlive {
+		return ErrSessionRevoked
+	}
+	if !targetFound {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE auth_sessions
+		SET revoked_at = $2
+		WHERE id = $1 AND user_id = $3 AND revoked_at IS NULL`,
+		targetSessionID, nowUTC, userID,
+	); err != nil {
+		return mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return mapPGError(err)
+	}
+	committed = true
+	return nil
+}
+
+// IsSessionActive reports whether sessionID exists for userID and is neither
+// revoked nor expired at now.
+func (r *PGRepository) IsSessionActive(ctx context.Context, userID, sessionID int64, now time.Time) (bool, error) {
+	if r == nil || r.pool == nil {
+		return false, errors.New("identity: nil pg pool")
+	}
+	var alive bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM auth_sessions
+			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > $3
+		)`,
+		sessionID, userID, now.UTC(),
+	).Scan(&alive)
+	if err != nil {
+		return false, mapPGError(err)
+	}
+	return alive, nil
+}
+
 var (
 	_ Repository               = (*PGRepository)(nil)
 	_ SessionPruner            = (*PGRepository)(nil)
 	_ startupDeletedUserLoader = (*PGRepository)(nil)
 	_ passwordSessionRotator   = (*PGRepository)(nil)
+	_ ownSessionRevoker        = (*PGRepository)(nil)
+	_ ownPrefsUpdater          = (*PGRepository)(nil)
+	_ sessionLivenessChecker   = (*PGRepository)(nil)
 )

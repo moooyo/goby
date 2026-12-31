@@ -18,7 +18,7 @@ import {
   type OpWithBody,
   type OperationCaller,
 } from '@goby/shared/httpClient';
-import { getPasskeyCredential } from '@goby/shared/passkey';
+import { assertPasskeySupported, getPasskeyCredential } from '@goby/shared/passkey';
 import {
   ADMIN_V1_OPERATION_SPECS,
   type AdminV1Operations,
@@ -104,6 +104,7 @@ export class AdminClient {
   private readonly http: HttpClient;
   readonly admin: OperationCaller<AdminV1Operations>;
   readonly v1: OperationCaller<V1Operations>;
+  private pendingLogout: Promise<void> | null = null;
 
   // Concise bound 1-to-1 operations (with positive-ID validation where required)
   readonly getSetupStatus: OpNoArgs<AdminV1Operations, 'getSetupStatus'>;
@@ -191,8 +192,17 @@ export class AdminClient {
     return this.http.buildEventsUrl(locationOrigin);
   }
 
-  getMe(signal?: AbortSignal): Promise<MeResponse> {
-    return this.v1('getCurrentUser', { options: { signal } });
+  getMe(signal?: AbortSignal, opts?: { suppressUnauthorized?: boolean }): Promise<MeResponse> {
+    return this.v1('getCurrentUser', {
+      options: {
+        signal,
+        ...(opts?.suppressUnauthorized ? { suppressUnauthorized: true } : {}),
+      },
+    });
+  }
+
+  getAuthEpoch(): number {
+    return this.http.getAuthEpoch();
   }
 
   /**
@@ -201,10 +211,14 @@ export class AdminClient {
    * without persisting any secret in browser storage.
    */
   async restoreSession(signal?: AbortSignal): Promise<User | null> {
+    const startEpoch = this.http.getAuthEpoch();
     try {
       const me = await this.v1('getCurrentUser', {
         options: { signal, suppressUnauthorized: true },
       });
+      if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+        return null;
+      }
       if (me.user.role !== 'admin') {
         this.http.setCookieAuth(false);
         return null;
@@ -216,20 +230,77 @@ export class AdminClient {
     }
   }
 
+  private trackLogoutPromise(req: Promise<unknown>): void {
+    const settled = req.then(
+      () => undefined,
+      () => undefined,
+    );
+    const prev = this.pendingLogout;
+    const combined = (
+      prev ? Promise.all([prev, settled]).then(() => undefined) : settled
+    ).finally(() => {
+      if (this.pendingLogout === combined) {
+        this.pendingLogout = null;
+      }
+    });
+    this.pendingLogout = combined;
+  }
+
+  private async revokeTransientSession(accessToken: string): Promise<void> {
+    if (!accessToken) {
+      return;
+    }
+    const req = this.v1('logoutNative', {
+      options: {
+        anonymous: true,
+        suppressUnauthorized: true,
+        keepalive: true,
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+    });
+    this.trackLogoutPromise(req);
+    await req.catch(() => {});
+  }
+
+  private async waitForPendingLogout(signal?: AbortSignal): Promise<void> {
+    while (this.pendingLogout) {
+      if (signal?.aborted) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      await this.pendingLogout;
+    }
+  }
+
   async login(
     username: string,
     password: string,
-    opts: { clientName?: string; deviceId?: string } = {},
+    opts: { clientName?: string; deviceId?: string; signal?: AbortSignal } = {},
   ): Promise<LoginResponse> {
+    const startEpoch = this.http.getAuthEpoch();
+    await this.waitForPendingLogout(opts.signal);
+    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     const res = await this.v1('loginNative', {
       body: {
         username: username.trim(),
         password,
         client_name: opts.clientName ?? 'goby-admin-web',
         device_id: opts.deviceId ?? 'admin-browser',
+        require_admin: true,
       },
-      options: { anonymous: true },
+      options: { signal: opts.signal, anonymous: true },
     });
+    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      await this.revokeTransientSession(res.access_token);
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     this.http.setToken(res.access_token);
     this.http.setCookieAuth(true);
     return res;
@@ -238,34 +309,69 @@ export class AdminClient {
   async loginWithPasskey(
     opts: { clientName?: string; deviceId?: string; signal?: AbortSignal } = {},
   ): Promise<LoginResponse> {
+    assertPasskeySupported();
+    const startEpoch = this.http.getAuthEpoch();
     const challenge = await this.v1('beginPasskeyLogin', {
       body: {},
       options: { signal: opts.signal, anonymous: true },
     });
+    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     const credential = await getPasskeyCredential(challenge.options, opts.signal);
+    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
+    await this.waitForPendingLogout(opts.signal);
+    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     const res = await this.v1('finishPasskeyLogin', {
       body: {
         challenge_id: challenge.challenge_id,
         credential,
         client_name: opts.clientName ?? 'goby-admin-web',
         device_id: opts.deviceId ?? 'admin-browser',
+        require_admin: true,
       },
       options: { signal: opts.signal, anonymous: true },
     });
+    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      await this.revokeTransientSession(res.access_token);
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     this.http.setToken(res.access_token);
     this.http.setCookieAuth(true);
     return res;
   }
 
   async logout(): Promise<void> {
-    try {
-      if (this.http.hasAuth()) {
-        await this.v1('logoutNative');
-      }
-    } finally {
-      this.http.setToken(null);
-      this.http.setCookieAuth(false);
+    const hadAuth = this.http.hasAuth();
+    const token = this.http.getToken();
+    // Clear local credentials before awaiting network so a slow logout never
+    // wipes out a newer admin session established while logoutNative is in flight.
+    this.clearSession();
+    if (!hadAuth) {
+      return;
     }
+    const req = this.v1('logoutNative', {
+      options: {
+        anonymous: true,
+        suppressUnauthorized: true,
+        keepalive: true,
+        ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+      },
+    });
+    this.trackLogoutPromise(req);
+    await req;
   }
 
   async initializeSetup(req: InitializeSetupRequest): Promise<InitializeSetupResponse> {
@@ -283,6 +389,7 @@ export class AdminClient {
       options: { anonymous: true },
     });
     this.http.setToken(res.access_token);
+    this.http.setCookieAuth(true);
     return res;
   }
 
@@ -299,10 +406,11 @@ export class AdminClient {
     });
   }
 
-  async resetUserPassword(userId: number, password: string) {
+  async resetUserPassword(userId: number, password: string, signal?: AbortSignal) {
     return this.admin('resetUserPassword', {
       path: { userId: requirePositiveId(userId) },
       body: { password },
+      options: { signal },
     });
   }
 

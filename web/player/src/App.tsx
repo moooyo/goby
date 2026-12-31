@@ -19,6 +19,7 @@ import {
 import { RealtimeEventClient } from '@goby/shared/realtimeEvents';
 import {
   api,
+  NativeApiError,
   type ItemSummary,
   type LibraryView,
   type PlayerAuthSession,
@@ -312,9 +313,16 @@ function PlayerShell() {
     () => parseUserPrefs(session?.user.ui_prefs as Record<string, unknown> | undefined),
     [session?.user.ui_prefs],
   );
-  const updateUserPrefs = useCallback(async (patch: Partial<UserPlaybackPrefs>) => {
-    await api.updatePreferences(toUiPrefsPatch(patch));
-  }, []);
+  const ownerUserId = session?.user.id ?? null;
+  const updateUserPrefs = useCallback(
+    async (patch: Partial<UserPlaybackPrefs>) => {
+      if (ownerUserId === null || api.getSession()?.user.id !== ownerUserId) {
+        return;
+      }
+      await api.updatePreferences(toUiPrefsPatch(patch));
+    },
+    [ownerUserId],
+  );
 
   const navigate = useCallback(
     (next: Route) => {
@@ -412,14 +420,27 @@ function PlayerShell() {
     };
   }, [cancelPendingScrollRestore, restoreScrollPosition]);
 
+  const sessionUserIdRef = useRef<number | null>(session?.user.id ?? null);
+  sessionUserIdRef.current = session?.user.id ?? null;
+
   useEffect(() => {
     const syncSession = () => {
       const next = api.getSession();
-      setActivePreferenceUserId(next?.user.id ?? null);
+      const prevUserId = sessionUserIdRef.current;
+      const nextUserId = next?.user.id ?? null;
+      sessionUserIdRef.current = nextUserId;
+      setActivePreferenceUserId(nextUserId);
       if (!next) {
         clearLegacyUnscopedPlayerStorage();
         queryCache.clear();
         setAudioQueue(EMPTY_AUDIO_QUEUE);
+      } else if (prevUserId === null || prevUserId !== nextUserId) {
+        clearLegacyUnscopedPlayerStorage();
+        queryCache.clear();
+        if (prevUserId !== null && prevUserId !== nextUserId) {
+          setAudioQueue(EMPTY_AUDIO_QUEUE);
+        }
+        setCheckingCookieSession(false);
       }
       setSession(next);
     };
@@ -449,20 +470,60 @@ function PlayerShell() {
   }, [checkingCookieSession]);
 
   // Subscribe to native /api/v1/events SSE stream and bridge directly into QueryCache.
+  const [sseReconnectNonce, setSseReconnectNonce] = useState(0);
   useEffect(() => {
     if (!session) return;
+    const effectSessionId = session.sessionId;
+    let active = true;
+    const policyController = new AbortController();
+
+    const finalizeRevocation = () => {
+      if (!active || api.getSession()?.sessionId !== effectSessionId) {
+        return;
+      }
+      api.clearSession();
+      setActivePreferenceUserId(null);
+      clearLegacyUnscopedPlayerStorage();
+      queryCache.clear();
+      setAudioQueue(EMPTY_AUDIO_QUEUE);
+      notify('当前会话已退出登录。');
+    };
+
     const rt = new RealtimeEventClient({
       getUrl: () => api.getEventsUrl(),
       onReconnect: () => {
         queryCache.invalidateMany(PLAYER_INVALIDATION_KEYS);
       },
-      onSessionRevoked: () => {
-        api.clearSession();
-        setActivePreferenceUserId(null);
-        clearLegacyUnscopedPlayerStorage();
-        queryCache.clear();
-        setAudioQueue(EMPTY_AUDIO_QUEUE);
-        notify('当前会话已退出登录。');
+      onSessionRevoked: (reason) => {
+        if (!active || api.getSession()?.sessionId !== effectSessionId) {
+          return;
+        }
+        // Policy updates (bitrate/library grants) close SSE without revoking
+        // the session; refresh profile, clear stale cache & reconnect.
+        if (reason === 'policy_updated') {
+          void api
+            .getMe(policyController.signal, { suppressUnauthorized: true })
+            .then((me) => {
+              if (!active || policyController.signal.aborted) return;
+              const current = api.getSession();
+              if (current && current.sessionId === effectSessionId) {
+                api.setSession({ ...current, sessionId: me.session_id, user: me.user });
+                queryCache.clear();
+                setSseReconnectNonce((n) => n + 1);
+              }
+            })
+            .catch((err: unknown) => {
+              if (!active || policyController.signal.aborted) return;
+              if (err instanceof NativeApiError && (err.status === 401 || err.status === 403)) {
+                finalizeRevocation();
+              }
+            });
+          return;
+        }
+        if (api.isChangingPasswordForSession(effectSessionId)) {
+          return;
+        }
+        finalizeRevocation();
       },
     });
     const unbind = bindRealtimeInvalidation(
@@ -479,10 +540,12 @@ function PlayerShell() {
     rt.start();
 
     return () => {
+      active = false;
+      policyController.abort();
       unbind();
       rt.stop();
     };
-  }, [session?.sessionId, session?.token, queryCache, notify]);
+  }, [session?.sessionId, session?.token, sseReconnectNonce, queryCache, notify]);
 
   // Auto-dismiss toast notifications.
   useEffect(() => {
@@ -507,19 +570,16 @@ function PlayerShell() {
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [navigate, route.page]);
 
-  const handleLogout = useCallback(async () => {
-    try {
-      await api.logout();
-    } finally {
-      setActivePreferenceUserId(null);
-      clearLegacyUnscopedPlayerStorage();
-      queryCache.clear();
-      setSession(null);
-      setAudioQueue(EMPTY_AUDIO_QUEUE);
-      setRoute({ page: 'home' });
-      currentHashRef.current = '#/home';
-      history.replaceState({}, '', '#/home');
-    }
+  const handleLogout = useCallback(() => {
+    setActivePreferenceUserId(null);
+    clearLegacyUnscopedPlayerStorage();
+    queryCache.clear();
+    setSession(null);
+    setAudioQueue(EMPTY_AUDIO_QUEUE);
+    setRoute({ page: 'home' });
+    currentHashRef.current = '#/home';
+    history.replaceState({}, '', '#/home');
+    void api.logout().catch(() => {});
   }, [queryCache]);
 
   const openLibrary = useCallback(
@@ -587,10 +647,13 @@ function PlayerShell() {
         <Suspense fallback={<RouteLoadingFallback />}>
           <LoginPage
             onAuthenticated={(next) => {
-              setActivePreferenceUserId(next.user.id);
-              clearLegacyUnscopedPlayerStorage();
-              queryCache.clear();
-              setCheckingCookieSession(false);
+              if (sessionUserIdRef.current !== next.user.id) {
+                sessionUserIdRef.current = next.user.id;
+                setActivePreferenceUserId(next.user.id);
+                clearLegacyUnscopedPlayerStorage();
+                queryCache.clear();
+                setCheckingCookieSession(false);
+              }
               setSession(next);
             }}
           />
@@ -649,7 +712,7 @@ function PlayerShell() {
         }`}
       >
         <ErrorBoundary
-          key={route.page === 'play' ? 'play' : routeToHash(route)}
+          key={`${session.user.id}:${route.page === 'play' ? 'play' : routeToHash(route)}`}
           fallback={renderPlayerErrorFallback}
         >
           <Suspense fallback={<RouteLoadingFallback fullScreen={route.page === 'play'} />}>

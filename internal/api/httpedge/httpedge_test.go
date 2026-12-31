@@ -316,6 +316,7 @@ func newTestAuthenticator(t *testing.T, rawToken string) Authenticator {
 		session: identity.Session{
 			ID:         1,
 			UserID:     1,
+			Protocol:   identity.DefaultProtocol,
 			CreatedAt:  now,
 			LastSeenAt: now,
 			ExpiresAt:  now.Add(time.Hour),
@@ -789,3 +790,163 @@ func TestHandleTypedFromCookiePropagation(t *testing.T) {
 		t.Fatalf("public endpoint with stale cookie status=%d, want 200 (body=%s)", recPub.Code, recPub.Body.String())
 	}
 }
+
+func TestNormalizeHostPort(t *testing.T) {
+	valid := []struct {
+		scheme, in, wantHost, wantPort string
+	}{
+		{"https", "Emby.Example.COM:443", "emby.example.com", "443"},
+		{"http", "emby.example.com:80", "emby.example.com", "80"},
+		{"https", "emby.example.com:8443", "emby.example.com", "8443"},
+		{"https", "[2001:db8::1]:443", "2001:db8::1", "443"},
+		{"https", "[2001:db8::0:1]:443", "2001:db8::1", "443"},
+		{"https", "[2001:db8::1]:8443", "2001:db8::1", "8443"},
+		{"http", "[::ffff:127.0.0.1]:8096", "::ffff:127.0.0.1", "8096"},
+		{"http", "[::ffff:7f00:1]:8096", "::ffff:127.0.0.1", "8096"},
+		{"http", "[::1]", "::1", "80"},
+	}
+	for _, tc := range valid {
+		gotHost, gotPort, ok := NormalizeHostPort(tc.scheme, tc.in)
+		if !ok || gotHost != tc.wantHost || gotPort != tc.wantPort {
+			t.Errorf("NormalizeHostPort(%q, %q) = (%q, %q, %v), want (%q, %q, true)", tc.scheme, tc.in, gotHost, gotPort, ok, tc.wantHost, tc.wantPort)
+		}
+	}
+	invalid := []string{
+		"",
+		":443",
+		"emby.example.com:",
+		"[::1]:",
+		"[a][b]",
+		"[not-an-ip]",
+		"[127.0.0.1]",
+		"[2001:db8::1]extra",
+		"emby.example.com:abc",
+		"emby.example.com:+443",
+		"emby.example.com:-1",
+		"emby.example.com:0",
+		"emby.example.com:0443",
+		"[::1]:080",
+		"emby.example.com : 443",
+		"emby.example.com\t:443",
+		"[::1]:\t443",
+		"emby.example.com:70000",
+		"emby.example.com/path",
+		"user@emby.example.com",
+		"emby%2eexample.com",
+		"emby.example.com?x=1",
+		"emby.example.com#frag",
+		"emby.example.com\\bad",
+		"emby.example.com\x00",
+		"emby.example.com\r\n",
+		"\temby.example.com",
+		" emby.example.com ",
+		"\u00a0emby.example.com",
+	}
+	for _, in := range invalid {
+		if h, p, ok := NormalizeHostPort("https", in); ok {
+			t.Errorf("NormalizeHostPort(https, %q) = (%q, %q, true), want invalid", in, h, p)
+		}
+	}
+
+	matcher := NewTrustedProxyMatcher([]string{"::1/128"})
+	reqBracketed := httptest.NewRequest(http.MethodPost, "http://emby.example.com/api/v1/auth/passkeys/login/begin", nil)
+	reqBracketed.RemoteAddr = "[::1]"
+	reqBracketed.Header.Set("X-Forwarded-Proto", "https")
+	if !matcher.ContainsRequest(reqBracketed) || !matcher.IsSecureRequest(reqBracketed) {
+		t.Fatal("expected TrustedProxyMatcher to accept portless bracketed IPv6 RemoteAddr [::1]")
+	}
+
+	// ClearMatchingSessionCookie preserves a newer cookie when a delayed logout revokes an older Bearer token.
+	recMismatch := httptest.NewRecorder()
+	reqMismatch := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/logout", nil)
+	reqMismatch.TLS = &tls.ConnectionState{}
+	reqMismatch.Header.Set("Authorization", "Bearer old-token")
+	reqMismatch.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "newer-token"})
+	matcher.ClearMatchingSessionCookie(recMismatch, reqMismatch)
+	if len(recMismatch.Result().Cookies()) != 0 {
+		t.Fatalf("ClearMatchingSessionCookie unexpectedly cleared newer cookie: %+v", recMismatch.Result().Cookies())
+	}
+	recMatch := httptest.NewRecorder()
+	reqMatch := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/logout", nil)
+	reqMatch.TLS = &tls.ConnectionState{}
+	reqMatch.Header.Set("Authorization", "Bearer same-token")
+	reqMatch.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "same-token"})
+	matcher.ClearMatchingSessionCookie(recMatch, reqMatch)
+	if len(recMatch.Result().Cookies()) != 1 || recMatch.Result().Cookies()[0].MaxAge >= 0 {
+		t.Fatalf("ClearMatchingSessionCookie failed to clear matching cookie: %+v", recMatch.Result().Cookies())
+	}
+	recCookieOnly := httptest.NewRecorder()
+	reqCookieOnly := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/logout", nil)
+	reqCookieOnly.TLS = &tls.ConnectionState{}
+	reqCookieOnly.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "cookie-only-token"})
+	matcher.ClearMatchingSessionCookie(recCookieOnly, reqCookieOnly)
+	if len(recCookieOnly.Result().Cookies()) != 1 || recCookieOnly.Result().Cookies()[0].MaxAge >= 0 {
+		t.Fatalf("ClearMatchingSessionCookie failed to clear cookie-only session: %+v", recCookieOnly.Result().Cookies())
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/me/passkeys", nil)
+	req.TLS = &tls.ConnectionState{}
+	for _, badOrigin := range []string{"https://emby.example.com?", "https://emby.example.com#", "https://emby%2eexample.com"} {
+		if matchesRequestOrigin(badOrigin, req, true, TrustedProxyMatcher{}) {
+			t.Errorf("matchesRequestOrigin(%q, strictOrigin=true) = true, want false", badOrigin)
+		}
+	}
+	reqBadHost := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/me/passkeys", nil)
+	reqBadHost.TLS = &tls.ConnectionState{}
+	reqBadHost.Host = "\u00a0emby.example.com"
+	reqBadHost.Header.Set("Origin", "https://emby.example.com")
+	if validateCookieSameOrigin(reqBadHost, TrustedProxyMatcher{}) {
+		t.Error("validateCookieSameOrigin accepted non-ASCII whitespace in Host")
+	}
+	reqDupRef := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/me/passkeys", nil)
+	reqDupRef.TLS = &tls.ConnectionState{}
+	reqDupRef.Header.Add("Referer", "https://emby.example.com/")
+	reqDupRef.Header.Add("Referer", "https://evil.example/")
+	if validateCookieSameOrigin(reqDupRef, TrustedProxyMatcher{}) {
+		t.Error("validateCookieSameOrigin accepted duplicate Referer headers")
+	}
+	reqUTF8Ref := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/me/passkeys", nil)
+	reqUTF8Ref.TLS = &tls.ConnectionState{}
+	reqUTF8Ref.Header.Set("Referer", " https://emby.example.com/item/电影?q=a b\t")
+	if !validateCookieSameOrigin(reqUTF8Ref, TrustedProxyMatcher{}) {
+		t.Error("validateCookieSameOrigin rejected valid same-origin Referer with UTF-8/space path")
+	}
+	reqBlankRefCSRF := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/me/passkeys", nil)
+	reqBlankRefCSRF.TLS = &tls.ConnectionState{}
+	reqBlankRefCSRF.Header.Set("Referer", "  \t ")
+	reqBlankRefCSRF.Header.Set(CSRFHeaderName, "1")
+	if !validateCookieSameOrigin(reqBlankRefCSRF, TrustedProxyMatcher{}) {
+		t.Error("validateCookieSameOrigin rejected blanked Referer when X-Goby-CSRF: 1 is present")
+	}
+	reqBlankRefNoCSRF := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/me/passkeys", nil)
+	reqBlankRefNoCSRF.TLS = &tls.ConnectionState{}
+	reqBlankRefNoCSRF.Header.Set("Referer", "")
+	if validateCookieSameOrigin(reqBlankRefNoCSRF, TrustedProxyMatcher{}) {
+		t.Error("validateCookieSameOrigin accepted blanked Referer without X-Goby-CSRF: 1")
+	}
+
+	// ClearMatchingSessionCookie only clears cookies matching the Bearer token (or cookie-auth requests).
+	t.Run("ClearMatchingSessionCookie", func(t *testing.T) {
+		cookieMatcher := TrustedProxyMatcher{}
+		recMismatch := httptest.NewRecorder()
+		reqMismatch := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/logout", nil)
+		reqMismatch.TLS = &tls.ConnectionState{}
+		reqMismatch.Header.Set("Authorization", "Bearer tok-alice-1")
+		reqMismatch.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "tok-bob"})
+		cookieMatcher.ClearMatchingSessionCookie(recMismatch, reqMismatch)
+		if len(recMismatch.Result().Cookies()) != 0 {
+			t.Fatalf("ClearMatchingSessionCookie cleared mismatched cookie: %+v", recMismatch.Result().Cookies())
+		}
+
+		recMatch := httptest.NewRecorder()
+		reqMatch := httptest.NewRequest(http.MethodPost, "https://emby.example.com/api/v1/auth/logout", nil)
+		reqMatch.TLS = &tls.ConnectionState{}
+		reqMatch.Header.Set("Authorization", "Bearer tok-alice-1")
+		reqMatch.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "tok-alice-1"})
+		cookieMatcher.ClearMatchingSessionCookie(recMatch, reqMatch)
+		if cookies := recMatch.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge != -1 {
+			t.Fatalf("ClearMatchingSessionCookie with matching cookie = %+v, want MaxAge=-1", cookies)
+		}
+	})
+}
+

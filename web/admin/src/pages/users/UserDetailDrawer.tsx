@@ -415,12 +415,12 @@ export function UserDetailDrawer({
                 <div className="users-status-card-copy">
                   <strong>
                     Passkey 无密码登录
-                    {passkeysLoaded && passkeys.length > 0 && (
+                    {passkeysLoaded && !passkeysError && passkeys.length > 0 && (
                       <span className="badge badge-acc" style={{ marginLeft: 8 }}>
                         已绑定 {passkeys.length} 个
                       </span>
                     )}
-                    {passkeysLoaded && passkeys.some((pk) => pk.clone_warning) && (
+                    {passkeysLoaded && !passkeysError && passkeys.some((pk) => pk.clone_warning) && (
                       <span className="badge badge-warn" style={{ marginLeft: 6 }}>
                         检测到计数异常
                       </span>
@@ -446,7 +446,7 @@ export function UserDetailDrawer({
                     <AdminIcon name="refresh" size={14} />
                     刷新
                   </button>
-                  {passkeys.length > 0 && (
+                  {passkeysLoaded && !passkeysError && passkeys.length > 0 && (
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"

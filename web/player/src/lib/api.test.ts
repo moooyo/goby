@@ -871,7 +871,7 @@ test('PlayerApiClient never writes access_token to localStorage and tolerates th
 
   const mockFetch = (async (input: RequestInfo | URL) => {
     const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
-    if (urlStr.endsWith('/api/v1/auth/login') || urlStr.endsWith('/api/v1/auth/password')) {
+    if (urlStr.endsWith('/api/v1/auth/login') || urlStr.endsWith('/api/v1/auth/me/password')) {
       return new Response(
         JSON.stringify({
           access_token: 'secret-token-never-persisted',
@@ -971,4 +971,55 @@ test('PlayerApiClient lists and deletes own passkeys via /api/v1/auth/me/passkey
     ]);
   });
 });
+
+test('PlayerApiClient preserves session on concurrent 401 during password change', async () => {
+  let resolvePw: (resp: Response) => void = () => {};
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    const pathname = new URL(urlStr).pathname;
+    if (pathname === '/api/v1/auth/me/password') {
+      return new Promise<Response>((resolve) => {
+        resolvePw = resolve;
+      });
+    }
+    if (pathname === '/api/v1/home') {
+      return new Response(
+        JSON.stringify({ error: { code: 'unauthorized', message: 'revoked old session' } }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  await withMockFetch(mockFetch, async () => {
+    const client = new PlayerApiClient('https://goby.example', new MemoryStorage());
+    client.setSession({ token: 'tok-s1', sessionId: 10, user: SAMPLE_USER });
+
+    const pwPromise = client.changePassword('old-secret', 'new-secret-123');
+    // Concurrent background call fails with 401 after backend rotated S1 -> S2.
+    await assert.rejects(
+      () => client.getHome(),
+      (err: unknown) => err instanceof NativeApiError && err.status === 401,
+    );
+    assert.equal(client.getSession()?.sessionId, 10);
+
+    resolvePw(
+      new Response(
+        JSON.stringify({
+          access_token: 'tok-s2',
+          token_type: 'Bearer',
+          session_id: 11,
+          user: SAMPLE_USER,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const rotated = await pwPromise;
+    assert.equal(rotated.sessionId, 11);
+    assert.equal(client.getSession()?.sessionId, 11);
+    assert.equal(client.getToken(), 'tok-s2');
+  });
+});
+
+
 

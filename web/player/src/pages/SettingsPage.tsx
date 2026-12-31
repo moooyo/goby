@@ -641,6 +641,7 @@ export function SettingsPage({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pwSaving, setPwSaving] = useState(false);
   const [pwError, setPwError] = useState('');
+  const pwSavingRef = useRef(false);
 
   useEffect(() => {
     lastSavedRef.current = initialPrefs;
@@ -655,10 +656,18 @@ export function SettingsPage({
     prefsRef.current = initialPrefs;
   }, [initialPrefs]);
 
+  const ownerUserId = session.user.id;
   const flushPrefsPatch = useCallback(() => {
     const patch = pendingPatchRef.current;
     pendingPatchRef.current = {};
-    if (Object.keys(patch).length === 0 || !api.getSession()) return;
+    const activeSession = api.getSession();
+    if (
+      Object.keys(patch).length === 0 ||
+      !activeSession ||
+      activeSession.user.id !== ownerUserId
+    ) {
+      return;
+    }
 
     const seq = ++saveSeqRef.current;
     const optimisticSnapshot = prefsRef.current;
@@ -685,7 +694,7 @@ export function SettingsPage({
         }
         onNotifyRef.current(err instanceof Error ? err.message : '无法保存偏好。');
       });
-  }, []);
+  }, [ownerUserId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -718,22 +727,22 @@ export function SettingsPage({
     api
       .listOwnSessions(controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && mountedRef.current) {
           setSessions(res.sessions ?? []);
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) {
-          onNotify('无法载入已登录设备。');
+        if (!controller.signal.aborted && mountedRef.current) {
+          onNotifyRef.current('无法载入已登录设备。');
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && mountedRef.current) {
           setSessionsLoading(false);
         }
       });
     return () => controller.abort();
-  }, [session.sessionId, onNotify]);
+  }, [session.sessionId]);
 
   function updatePrefs(patch: Partial<UserPlaybackPrefs>, debounceMs = 0) {
     const next = { ...prefsRef.current, ...patch };
@@ -789,19 +798,21 @@ export function SettingsPage({
       if (seq === saveSeqRef.current) {
         lastSavedRef.current = defaults;
       }
-      onNotify('已恢复默认偏好。');
+      onNotifyRef.current('已恢复默认偏好。');
     } catch (err) {
-      if (seq === saveSeqRef.current) {
+      if (mountedRef.current && seq === saveSeqRef.current) {
         prefsRef.current = previousPrefs;
         setPrefs(previousPrefs);
         setQualityCap(saveLocalPlaybackPrefs({ qualityCap: previousQuality }).qualityCap);
       }
-      onNotify(err instanceof Error ? err.message : '无法恢复默认偏好。');
+      onNotifyRef.current(err instanceof Error ? err.message : '无法恢复默认偏好。');
     } finally {
       if (seq > settledSeqRef.current) {
         settledSeqRef.current = seq;
       }
-      setResetting(false);
+      if (mountedRef.current) {
+        setResetting(false);
+      }
     }
   }
 
@@ -810,17 +821,22 @@ export function SettingsPage({
     setRevokingId(target.id);
     try {
       await api.revokeOwnSession(target.id);
-      setSessions((prev) => prev.filter((s) => s.id !== target.id));
-      onNotify('已让该设备退出登录。');
+      if (mountedRef.current) {
+        setSessions((prev) => prev.filter((s) => s.id !== target.id));
+      }
+      onNotifyRef.current('已让该设备退出登录。');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法让该设备退出登录。');
+      onNotifyRef.current(err instanceof Error ? err.message : '无法让该设备退出登录。');
     } finally {
-      setRevokingId(null);
+      if (mountedRef.current) {
+        setRevokingId(null);
+      }
     }
   }
 
   async function handleChangePassword(event: FormEvent) {
     event.preventDefault();
+    if (pwSavingRef.current) return;
     setPwError('');
     if (!currentPassword) {
       setPwError('请输入当前密码。');
@@ -834,17 +850,31 @@ export function SettingsPage({
       setPwError('两次输入的新密码不一致。');
       return;
     }
+    pwSavingRef.current = true;
     setPwSaving(true);
     try {
       await api.changePassword(currentPassword, newPassword);
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      onNotify('密码已更新，其他设备已退出登录。');
+      if (mountedRef.current) {
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+      }
+      onNotifyRef.current('密码已更新，其他设备已退出登录。');
     } catch (err) {
-      setPwError(err instanceof Error ? err.message : '无法修改密码。');
+      if (err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : '无法修改密码。';
+      if (mountedRef.current) {
+        setPwError(msg);
+      } else {
+        onNotifyRef.current(msg);
+      }
     } finally {
-      setPwSaving(false);
+      pwSavingRef.current = false;
+      if (mountedRef.current) {
+        setPwSaving(false);
+      }
     }
   }
 
@@ -1224,6 +1254,7 @@ export function SettingsPage({
                   autoComplete="current-password"
                   value={currentPassword}
                   onChange={(event) => setCurrentPassword(event.currentTarget.value)}
+                  disabled={pwSaving}
                   required
                 />
               </label>
@@ -1237,6 +1268,7 @@ export function SettingsPage({
                   placeholder="至少 8 个字符"
                   value={newPassword}
                   onChange={(event) => setNewPassword(event.currentTarget.value)}
+                  disabled={pwSaving}
                   required
                 />
               </label>
@@ -1249,6 +1281,7 @@ export function SettingsPage({
                   minLength={8}
                   value={confirmPassword}
                   onChange={(event) => setConfirmPassword(event.currentTarget.value)}
+                  disabled={pwSaving}
                   required
                 />
               </label>

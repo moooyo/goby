@@ -50,7 +50,8 @@ type Handler struct {
 	nodeID                    string
 	identity                  *identity.Service
 	webAuthn                  *identity.WebAuthnManager
-	passkeyBeginLimiter       *passkeyBeginLimiter
+	passkeyLoginBeginLimiter  *passkeyBeginLimiter
+	passkeyRegBeginLimiter    *passkeyBeginLimiter
 	loginLimiter              *identity.LoginRateLimiter
 	catalog                   *catalog.Service
 	collections               *collections.Service
@@ -93,7 +94,7 @@ func NewHandler(cfg Config) *Handler {
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
-		nowFn = func() time.Time { return time.Now().UTC() }
+		nowFn = time.Now
 	}
 	loginLimiter := cfg.LoginRateLimiter
 	if loginLimiter == nil {
@@ -136,7 +137,8 @@ func NewHandler(cfg Config) *Handler {
 		nodeID:                    nodeID,
 		identity:                  cfg.Identity,
 		webAuthn:                  webAuthnMgr,
-		passkeyBeginLimiter:       newPasskeyBeginLimiter(nowFn),
+		passkeyLoginBeginLimiter:  newPasskeyBeginLimiter(passkeyLoginBeginLimit, passkeyLoginBeginWindow, nowFn),
+		passkeyRegBeginLimiter:    newPasskeyBeginLimiter(passkeyRegBeginLimit, passkeyRegBeginWindow, nowFn),
 		loginLimiter:              loginLimiter,
 		catalog:                   cfg.Catalog,
 		collections:               cfg.Collections,

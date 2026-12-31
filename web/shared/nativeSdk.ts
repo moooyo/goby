@@ -49,6 +49,7 @@ export class NativeApiError extends ApiError {
 export class GobyNativeClient {
   protected readonly http: HttpClient;
   readonly v1: OperationCaller<V1Operations>;
+  protected pendingLogout: Promise<void> | null = null;
 
   // Bound 1-to-1 /api/v1 operations
   readonly getSeriesSeasons: OpById<V1Operations, 'listSeriesSeasons'>;
@@ -57,9 +58,6 @@ export class GobyNativeClient {
   readonly startPlaybackSession: OpWithBody<V1Operations, 'createPlaybackSession'>;
   readonly reportProgress: OpWithBody<V1Operations, 'reportPlaybackProgress'>;
   readonly reportStop: OpWithBody<V1Operations, 'reportPlaybackStop'>;
-  readonly listOwnSessions: OpNoArgs<V1Operations, 'listOwnSessions'>;
-  readonly revokeOwnSession: OpById<V1Operations, 'revokeOwnSession'>;
-  readonly listOwnPasskeys: OpNoArgs<V1Operations, 'listOwnPasskeys'>;
   readonly deleteOwnPasskey: OpById<V1Operations, 'deleteOwnPasskey'>;
   readonly upsertManualMarker: OpByIdBody<V1Operations, 'upsertManualMarker'>;
   readonly uploadExternalSubtitle: OpByIdBody<V1Operations, 'uploadExternalSubtitle'>;
@@ -86,9 +84,6 @@ export class GobyNativeClient {
     this.startPlaybackSession = b.withBody('createPlaybackSession');
     this.reportProgress = b.withBody('reportPlaybackProgress');
     this.reportStop = b.withBody('reportPlaybackStop');
-    this.listOwnSessions = b.noArgs('listOwnSessions');
-    this.revokeOwnSession = b.byId('revokeOwnSession', 'sessionId');
-    this.listOwnPasskeys = b.noArgs('listOwnPasskeys');
     this.deleteOwnPasskey = b.byId('deleteOwnPasskey', 'passkeyId');
     this.upsertManualMarker = b.byIdBody('upsertManualMarker', 'itemId');
     this.uploadExternalSubtitle = b.byIdBody('uploadExternalSubtitle', 'itemId');
@@ -150,6 +145,33 @@ export class GobyNativeClient {
     this.http.sendJsonKeepalive(V1_OPERATION_SPECS.reportPlaybackProgress.path, payload);
   }
 
+  protected trackLogoutPromise(req: Promise<unknown>): void {
+    const settled = req.then(
+      () => undefined,
+      () => undefined,
+    );
+    const prev = this.pendingLogout;
+    const combined = (
+      prev ? Promise.all([prev, settled]).then(() => undefined) : settled
+    ).finally(() => {
+      if (this.pendingLogout === combined) {
+        this.pendingLogout = null;
+      }
+    });
+    this.pendingLogout = combined;
+  }
+
+  protected async waitForPendingLogout(signal?: AbortSignal): Promise<void> {
+    while (this.pendingLogout) {
+      if (signal?.aborted) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      await this.pendingLogout;
+    }
+  }
+
   protected async authenticate(
     username: string,
     password: string,
@@ -157,10 +179,23 @@ export class GobyNativeClient {
     deviceId = 'web',
     signal?: AbortSignal,
   ): Promise<LoginResponse> {
+    const startEpoch = this.http.getAuthEpoch();
+    await this.waitForPendingLogout(signal);
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     const res = await this.v1('loginNative', {
       body: { username, password, client_name: clientName, device_id: deviceId },
       options: { signal, anonymous: true },
     });
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      await this.revokeTransientSession(res.access_token);
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     this.http.setToken(res.access_token);
     return res;
   }
@@ -172,13 +207,42 @@ export class GobyNativeClient {
     });
   }
 
+  protected async revokeTransientSession(accessToken: string): Promise<void> {
+    if (!accessToken) {
+      return;
+    }
+    const req = this.v1('logoutNative', {
+      options: {
+        anonymous: true,
+        suppressUnauthorized: true,
+        keepalive: true,
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+    });
+    this.trackLogoutPromise(req);
+    await req.catch(() => {});
+  }
+
   protected async finishPasskeyAuthenticate(
     challengeId: string,
     credential: Record<string, unknown>,
     clientName = 'goby-web-player',
     deviceId = 'web',
     signal?: AbortSignal,
+    expectedAuthEpoch?: number,
   ): Promise<LoginResponse> {
+    const startEpoch = expectedAuthEpoch ?? this.http.getAuthEpoch();
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
+    await this.waitForPendingLogout(signal);
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     const res = await this.v1('finishPasskeyLogin', {
       body: {
         challenge_id: challengeId,
@@ -188,6 +252,12 @@ export class GobyNativeClient {
       },
       options: { signal, anonymous: true },
     });
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      await this.revokeTransientSession(res.access_token);
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     this.http.setToken(res.access_token);
     return res;
   }
@@ -215,14 +285,31 @@ export class GobyNativeClient {
     });
   }
 
+  protected dispatchTrackedLogout(token: string | null, signal?: AbortSignal): Promise<void> {
+    const req = this.v1('logoutNative', {
+      options: {
+        signal,
+        anonymous: true,
+        suppressUnauthorized: true,
+        keepalive: true,
+        ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+      },
+    });
+    this.trackLogoutPromise(req);
+    return req.then(() => undefined);
+  }
+
   async logout(signal?: AbortSignal): Promise<void> {
-    try {
-      if (this.http.hasAuth()) {
-        await this.v1('logoutNative', { options: { signal } });
-      }
-    } finally {
-      this.http.setToken(null);
+    const hadAuth = this.http.hasAuth();
+    const token = this.http.getToken();
+    // Clear local credentials before awaiting network so a slow logout never
+    // wipes out a newer session established while the request is in flight.
+    this.http.setToken(null);
+    this.http.setCookieAuth(false);
+    if (!hadAuth) {
+      return;
     }
+    await this.dispatchTrackedLogout(token, signal);
   }
 
   async changeOwnPassword(
@@ -230,16 +317,28 @@ export class GobyNativeClient {
     newPassword: string,
     signal?: AbortSignal,
   ): Promise<LoginResponse> {
+    const startEpoch = this.http.getAuthEpoch();
     const res = await this.v1('changeOwnPassword', {
       body: { current_password: currentPassword, new_password: newPassword },
       options: { signal },
     });
+    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
+      await this.revokeTransientSession(res.access_token);
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      throw err;
+    }
     this.http.setToken(res.access_token);
     return res;
   }
 
-  getMe(signal?: AbortSignal) {
-    return this.v1('getCurrentUser', { options: { signal } });
+  getMe(signal?: AbortSignal, opts?: { suppressUnauthorized?: boolean }) {
+    return this.v1('getCurrentUser', {
+      options: {
+        signal,
+        ...(opts?.suppressUnauthorized ? { suppressUnauthorized: true } : {}),
+      },
+    });
   }
 
   getHome(limit = 20, signal?: AbortSignal) {
@@ -294,8 +393,23 @@ export class GobyNativeClient {
     return this.v1('setItemFavorite', { path: { itemId }, body: { favorite }, options: { signal } });
   }
 
+  listOwnSessions(signal?: AbortSignal) {
+    return this.v1('listOwnSessions', { options: { signal } });
+  }
+
+  revokeOwnSession(sessionId: number, signal?: AbortSignal) {
+    return this.v1('revokeOwnSession', { path: { sessionId }, options: { signal } });
+  }
+
+  listOwnPasskeys(signal?: AbortSignal) {
+    return this.v1('listOwnPasskeys', { options: { signal } });
+  }
+
   updateOwnPreferences(uiPrefs: Record<string, unknown>, signal?: AbortSignal) {
-    return this.v1('updateOwnPreferences', { body: { ui_prefs: uiPrefs }, options: { signal } });
+    return this.v1('updateOwnPreferences', {
+      body: { ui_prefs: uiPrefs },
+      options: { signal },
+    });
   }
 
   getItemDownloadUrl(

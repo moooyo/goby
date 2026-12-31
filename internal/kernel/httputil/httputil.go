@@ -55,20 +55,52 @@ func WriteJSON(w http.ResponseWriter, status int, payload any) {
 	_, _ = w.Write(data)
 }
 
+func isValidJSONMediaType(mediaType string) bool {
+	if mediaType == "application/json" {
+		return true
+	}
+	return strings.HasPrefix(mediaType, "application/") &&
+		strings.HasSuffix(mediaType, "+json") &&
+		len(mediaType) > len("application/+json")
+}
+
+// ValidateJSONContentType checks that r carries at most one Content-Type header
+// and that it parses as application/json or an application/*+json media type.
+// When required is true, an absent Content-Type header also returns
+// ErrUnsupportedMediaType.
+func ValidateJSONContentType(r *http.Request, required bool) error {
+	values := r.Header.Values("Content-Type")
+	if len(values) == 0 {
+		if required {
+			return ErrUnsupportedMediaType
+		}
+		return nil
+	}
+	if len(values) > 1 {
+		return fmt.Errorf("%w: multiple Content-Type headers", ErrUnsupportedMediaType)
+	}
+	ct := strings.TrimSpace(values[0])
+	if ct == "" {
+		return ErrUnsupportedMediaType
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnsupportedMediaType, err)
+	}
+	if !isValidJSONMediaType(mediaType) {
+		return fmt.Errorf("%w: %s", ErrUnsupportedMediaType, mediaType)
+	}
+	return nil
+}
+
 // DecodeJSONBody reads up to maxBytes (defaulting to MaxJSONBodyBytes when <= 0)
 // from r.Body and unmarshals JSON into dst. When Content-Type is present, it
 // must parse as application/json or a +json structured media type; otherwise
 // ErrUnsupportedMediaType is returned. When allowEmpty is true, nil or
 // whitespace-only bodies return nil without modifying dst.
 func DecodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, allowEmpty bool) error {
-	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
-		mediaType, _, err := mime.ParseMediaType(ct)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrUnsupportedMediaType, err)
-		}
-		if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
-			return fmt.Errorf("%w: %s", ErrUnsupportedMediaType, mediaType)
-		}
+	if err := ValidateJSONContentType(r, false); err != nil {
+		return err
 	}
 	if r.Body == nil {
 		if allowEmpty {

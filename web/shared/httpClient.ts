@@ -290,6 +290,7 @@ export class HttpClient {
   private readonly cache?: RequestCache;
   private bearerToken: string | null = null;
   private cookieAuth = false;
+  private authEpoch = 0;
   private onUnauthorized?: () => void;
 
   constructor(config: HttpClientConfig = {}) {
@@ -322,7 +323,11 @@ export class HttpClient {
   }
 
   setToken(token: string | null): void {
-    this.bearerToken = token && token.trim().length > 0 ? token.trim() : null;
+    const next = token && token.trim().length > 0 ? token.trim() : null;
+    if (next !== this.bearerToken) {
+      this.bearerToken = next;
+      this.authEpoch += 1;
+    }
   }
 
   hasCookieAuth(): boolean {
@@ -330,11 +335,18 @@ export class HttpClient {
   }
 
   setCookieAuth(active: boolean): void {
-    this.cookieAuth = active;
+    if (active || active !== this.cookieAuth) {
+      this.cookieAuth = active;
+      this.authEpoch += 1;
+    }
   }
 
   hasAuth(): boolean {
     return this.hasToken() || this.cookieAuth;
+  }
+
+  getAuthEpoch(): number {
+    return this.authEpoch;
   }
 
   setUnauthorizedHandler(handler: (() => void) | undefined): void {
@@ -406,12 +418,22 @@ export class HttpClient {
     if (options.keepalive !== undefined) init.keepalive = options.keepalive;
     if (this.cache !== undefined) init.cache = this.cache;
 
+    const reqAuthEpoch = this.authEpoch;
     const doFetch: FetchFn = this.fetchImpl ?? ((input, reqInit) => globalThis.fetch(input, reqInit));
     const resp = await doFetch(`${this.baseUrl}${path}`, init);
     if (!resp.ok) {
       const error = await parseErrorResponse(resp, this.createError);
-      if (resp.status === 401 && !options.anonymous && !options.suppressUnauthorized) {
-        this.onUnauthorized?.();
+      if (
+        !options.anonymous &&
+        !options.suppressUnauthorized &&
+        this.authEpoch === reqAuthEpoch
+      ) {
+        const isUnauthorized =
+          (resp.status === 401 && error.code !== 'invalid_password') ||
+          (resp.status === 403 && error.code === 'user_disabled');
+        if (isUnauthorized) {
+          this.onUnauthorized?.();
+        }
       }
       throw error;
     }

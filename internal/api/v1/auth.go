@@ -1,6 +1,7 @@
 package apiv1
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -16,10 +17,11 @@ import (
 
 // LoginRequest is the native credential payload for POST /api/v1/auth/login.
 type LoginRequest struct {
-	Username   string `json:"username"`
-	Password   string `json:"password"`
-	ClientName string `json:"client_name,omitempty"`
-	DeviceID   string `json:"device_id,omitempty"`
+	Username     string `json:"username"`
+	Password     string `json:"password"`
+	ClientName   string `json:"client_name,omitempty"`
+	DeviceID     string `json:"device_id,omitempty"`
+	RequireAdmin bool   `json:"require_admin,omitempty"`
 }
 
 // LoginResponse returns an opaque bearer access token and authenticated user profile.
@@ -43,16 +45,17 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request, req LoginR
 	if h.identity == nil {
 		return LoginResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
-	rawToken, principal, retryAfter, err := h.loginLimiter.AuthenticateWithRateLimit(
+	rawToken, principal, retryAfter, err := h.loginLimiter.AuthenticateWithClientIPOptions(
 		r.Context(),
 		h.identity,
-		r,
+		h.clientIP(r),
 		req.Username,
 		req.Password,
 		req.ClientName,
 		req.DeviceID,
 		identity.DefaultProtocol,
 		h.sessionTTL,
+		identity.AuthenticateOptions{RequireAdmin: req.RequireAdmin},
 	)
 	if err != nil {
 		switch {
@@ -69,10 +72,18 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request, req LoginR
 				"passkey_required",
 				"this account requires passkey sign-in",
 			)
+		case errors.Is(err, identity.ErrAdminRequired):
+			return LoginResponse{}, httpedge.NewError(
+				http.StatusForbidden,
+				"admin_required",
+				"administrator privileges are required",
+			)
 		case errors.Is(err, identity.ErrUnauthorized):
 			return LoginResponse{}, httpedge.Unauthorized("invalid username or password")
 		case errors.Is(err, identity.ErrDisabled):
 			return LoginResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
+		case errors.Is(err, context.Canceled):
+			return LoginResponse{}, err
 		case errors.Is(err, identity.ErrForbidden):
 			return LoginResponse{}, httpedge.NewError(http.StatusForbidden, "session_limit_reached", "maximum active sessions reached")
 		default:
@@ -91,9 +102,12 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request, req LoginR
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
 	if err := h.identity.RevokeSession(r.Context(), principal.SessionID); err != nil && !errors.Is(err, identity.ErrNotFound) {
+		if errors.Is(err, context.Canceled) {
+			return httpedge.NoBody{}, err
+		}
 		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
-	h.trustedProxies.ClearSessionCookie(w, r)
+	h.trustedProxies.ClearMatchingSessionCookie(w, r)
 	return httpedge.NoBody{}, nil
 }
 
@@ -143,10 +157,15 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 	if len(req.NewPassword) > 72 {
 		return LoginResponse{}, httpedge.BadRequest("new_password must be at most 72 bytes")
 	}
-	var clientIP string
+	var pwAttempt identity.LoginAttempt
 	if h.loginLimiter != nil {
-		clientIP = h.loginLimiter.ClientIP(r)
-		if ok, retryAfter := h.loginLimiter.Allow(clientIP, principal.User.Username); !ok {
+		clientIP := h.clientIP(r)
+		var (
+			ok         bool
+			retryAfter time.Duration
+		)
+		pwAttempt, ok, retryAfter = h.loginLimiter.BeginAttemptTracked(clientIP, principal.User.Username)
+		if !ok {
 			secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
 			return LoginResponse{}, httpedge.NewError(
 				http.StatusTooManyRequests,
@@ -158,6 +177,7 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 	rawToken, nextPrincipal, err := h.identity.ChangeOwnPasswordWithSession(
 		r.Context(),
 		principal.User.ID,
+		principal.SessionID,
 		req.CurrentPassword,
 		req.NewPassword,
 		principal.ClientName,
@@ -168,18 +188,20 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		if h.loginLimiter != nil {
 			if errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, identity.ErrDisabled) {
-				h.loginLimiter.RecordFailure(clientIP, principal.User.Username)
+				h.loginLimiter.RecordFailureTracked(pwAttempt)
 			} else {
-				h.loginLimiter.EndAttempt(clientIP, principal.User.Username)
+				h.loginLimiter.EndAttemptTracked(pwAttempt)
 			}
 		}
 		switch {
+		case errors.Is(err, context.Canceled):
+			return LoginResponse{}, err
+		case errors.Is(err, identity.ErrSessionRevoked), errors.Is(err, identity.ErrNotFound):
+			return LoginResponse{}, httpedge.Unauthorized("session is no longer active")
 		case errors.Is(err, identity.ErrUnauthorized):
 			return LoginResponse{}, httpedge.NewError(http.StatusUnauthorized, "invalid_password", "current password is incorrect")
 		case errors.Is(err, identity.ErrDisabled):
 			return LoginResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
-		case errors.Is(err, identity.ErrNotFound):
-			return LoginResponse{}, httpedge.NotFound("user not found")
 		case errors.Is(err, bcrypt.ErrPasswordTooLong):
 			return LoginResponse{}, httpedge.BadRequest("new_password must be at most 72 bytes")
 		default:
@@ -187,7 +209,7 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if h.loginLimiter != nil {
-		h.loginLimiter.RecordSuccess(clientIP, principal.User.Username)
+		h.loginLimiter.RecordSuccessTracked(pwAttempt)
 	}
 	h.trustedProxies.SetSessionCookie(w, r, rawToken, h.sessionTTL)
 	return LoginResponse{
@@ -202,13 +224,15 @@ func (h *Handler) handleUpdateOwnPreferences(_ http.ResponseWriter, r *http.Requ
 	if req.UIPrefs == nil {
 		return MeResponse{}, httpedge.BadRequest("ui_prefs object is required")
 	}
-	updated, err := h.identity.UpdateOwnPreferences(r.Context(), principal.User.ID, req.UIPrefs)
+	updated, err := h.identity.UpdateOwnPreferences(r.Context(), principal.User.ID, principal.SessionID, req.UIPrefs)
 	if err != nil {
 		switch {
+		case errors.Is(err, context.Canceled):
+			return MeResponse{}, err
 		case errors.Is(err, identity.ErrDisabled):
 			return MeResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
-		case errors.Is(err, identity.ErrNotFound):
-			return MeResponse{}, httpedge.NotFound("user not found")
+		case errors.Is(err, identity.ErrSessionRevoked), errors.Is(err, identity.ErrNotFound):
+			return MeResponse{}, httpedge.Unauthorized("session is no longer active")
 		case isUIPrefsValidationError(err):
 			return MeResponse{}, httpedge.BadRequest(err.Error())
 		default:
@@ -233,9 +257,18 @@ func isUIPrefsValidationError(err error) bool {
 }
 
 func (h *Handler) handleListOwnSessions(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (UserSessionsResponse, error) {
-	sessions, err := h.identity.ListUserSessions(r.Context(), principal.User.ID)
+	sessions, err := h.identity.ListOwnSessions(r.Context(), principal.User.ID, principal.SessionID)
 	if err != nil {
-		return UserSessionsResponse{}, httpedge.InternalError("failed to list user sessions")
+		switch {
+		case errors.Is(err, context.Canceled):
+			return UserSessionsResponse{}, err
+		case errors.Is(err, identity.ErrDisabled):
+			return UserSessionsResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
+		case errors.Is(err, identity.ErrSessionRevoked), errors.Is(err, identity.ErrNotFound):
+			return UserSessionsResponse{}, httpedge.Unauthorized("session is no longer active")
+		default:
+			return UserSessionsResponse{}, httpedge.InternalError("failed to list user sessions")
+		}
 	}
 	out := make([]UserSessionItem, 0, len(sessions))
 	for _, s := range sessions {
@@ -261,14 +294,22 @@ func (h *Handler) handleRevokeOwnSession(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
 	}
-	if err := h.identity.RevokeOwnSession(r.Context(), principal.User.ID, sessionID); err != nil {
-		if errors.Is(err, identity.ErrNotFound) {
+	if err := h.identity.RevokeOwnSession(r.Context(), principal.User.ID, sessionID, principal.SessionID); err != nil {
+		switch {
+		case errors.Is(err, context.Canceled):
+			return httpedge.NoBody{}, err
+		case errors.Is(err, identity.ErrSessionRevoked):
+			return httpedge.NoBody{}, httpedge.Unauthorized("session is no longer active")
+		case errors.Is(err, identity.ErrDisabled):
+			return httpedge.NoBody{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
+		case errors.Is(err, identity.ErrNotFound):
 			return httpedge.NoBody{}, httpedge.NotFound("session not found")
+		default:
+			return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 		}
-		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
 	if sessionID == principal.SessionID {
-		h.trustedProxies.ClearSessionCookie(w, r)
+		h.trustedProxies.ClearMatchingSessionCookie(w, r)
 	}
 	return httpedge.NoBody{}, nil
 }

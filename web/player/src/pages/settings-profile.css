@@ -765,7 +765,8 @@
   color: rgba(243, 242, 240, 0.55);
 }
 
-.settings-device-list {
+.settings-device-list,
+.settings-passkey-list {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -870,6 +871,12 @@
 .settings-pill-btn--danger {
   color: #ff9b8a;
   border-color: rgba(255, 155, 138, 0.32);
+}
+
+.settings-device-badge--danger {
+  background: rgba(255, 120, 102, 0.14);
+  border: 1px solid rgba(255, 155, 138, 0.36);
+  color: #ff9b8a;
 }
 
 /* Unified mobile breakpoint <= 719px */

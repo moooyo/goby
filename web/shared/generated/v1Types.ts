@@ -33,6 +33,7 @@ export interface LoginRequest {
   password: string;
   client_name?: string;
   device_id?: string;
+  require_admin?: boolean;
 }
 
 export interface User {
@@ -74,6 +75,7 @@ export interface FinishPasskeyLoginRequest {
   credential: Record<string, unknown>;
   client_name?: string;
   device_id?: string;
+  require_admin?: boolean;
 }
 
 export interface PasskeySummary {
@@ -740,15 +742,17 @@ export interface V1Operations {
       200: LoginResponse;
       401: ErrorEnvelope;
       403: ErrorEnvelope;
+      415: ErrorEnvelope;
     };
   };
   /** Start a passwordless WebAuthn Passkey login ceremony */
   beginPasskeyLogin: {
     method: 'POST';
     path: '/api/v1/auth/passkeys/login/begin';
-    requestBody?: BeginPasskeyLoginRequest;
+    requestBody: BeginPasskeyLoginRequest;
     responses: {
       200: PasskeyChallengeResponse;
+      415: ErrorEnvelope;
     };
   };
   /** Verify a WebAuthn Passkey assertion and issue a native session */
@@ -760,6 +764,7 @@ export interface V1Operations {
       200: LoginResponse;
       401: ErrorEnvelope;
       403: ErrorEnvelope;
+      415: ErrorEnvelope;
     };
   };
   /** List WebAuthn Passkeys bound to the authenticated user */
@@ -777,6 +782,7 @@ export interface V1Operations {
     requestBody?: BeginPasskeyRegistrationRequest;
     responses: {
       200: PasskeyChallengeResponse;
+      415: ErrorEnvelope;
     };
   };
   /** Verify and persist a newly bound WebAuthn Passkey */
@@ -788,6 +794,7 @@ export interface V1Operations {
       201: PasskeySummary;
       400: ErrorEnvelope;
       409: ErrorEnvelope;
+      415: ErrorEnvelope;
     };
   };
   /** Remove a bound WebAuthn Passkey owned by the authenticated user */

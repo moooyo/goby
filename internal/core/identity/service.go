@@ -207,7 +207,7 @@ func NewService(repo Repository, opts ...Option) *Service {
 		revocationTTL:      DefaultRevocationTTL,
 		tokenCacheTTL:      DefaultTokenCacheTTL,
 		touchFlushInterval: DefaultTouchFlushInterval,
-		now:                func() time.Time { return time.Now().UTC() },
+		now:                time.Now,
 	}
 	for i := range s.touchShards {
 		s.touchShards[i].pending = make(map[int64]time.Time)
@@ -423,7 +423,19 @@ type startupDeletedUserLoader interface {
 }
 
 type passwordSessionRotator interface {
-	UpdatePasswordAndCreateSession(ctx context.Context, userID int64, expectedAuthGen int64, passwordHash string, session Session, tokenHash []byte, now time.Time) (User, Session, []int64, error)
+	UpdatePasswordAndCreateSession(ctx context.Context, userID int64, callerSessionID int64, expectedAuthGen int64, passwordHash string, session Session, tokenHash []byte, now time.Time) (User, Session, []int64, error)
+}
+
+type ownSessionRevoker interface {
+	RevokeOwnSession(ctx context.Context, userID int64, callerSessionID int64, targetSessionID int64, now time.Time) error
+}
+
+type ownPrefsUpdater interface {
+	UpdateOwnUIPrefs(ctx context.Context, userID int64, callerSessionID int64, patch map[string]any, now time.Time) (User, error)
+}
+
+type sessionLivenessChecker interface {
+	IsSessionActive(ctx context.Context, userID int64, sessionID int64, now time.Time) (bool, error)
 }
 
 // WarmRevocations loads exceptional UserAuthState snapshots and recently
@@ -728,7 +740,8 @@ func (s *Service) emitPasswordResetRevocation(st UserAuthState, revokedIDs []int
 	})
 }
 
-// ListUserSessions returns all non-revoked, unexpired sessions for userID.
+// ListUserSessions returns all non-revoked, unexpired sessions for userID
+// (including disabled accounts, for administrative inspection).
 func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session, error) {
 	if s == nil || s.repo == nil {
 		return nil, errNilRepository
@@ -740,6 +753,67 @@ func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session
 		return nil, err
 	}
 	return s.repo.ListUserSessions(ctx, userID, s.now().UTC())
+}
+
+func (s *Service) isSessionActive(ctx context.Context, userID, sessionID int64, now time.Time) (bool, error) {
+	if sessionID <= 0 {
+		return true, nil
+	}
+	if chk, ok := s.repo.(sessionLivenessChecker); ok {
+		return chk.IsSessionActive(ctx, userID, sessionID, now)
+	}
+	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
+	if err != nil {
+		return false, err
+	}
+	for _, sess := range sessions {
+		if sess.ID == sessionID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ListOwnSessions returns all non-revoked, unexpired sessions for an active
+// (non-disabled) user after verifying callerSessionID liveness (when > 0).
+func (s *Service) ListOwnSessions(ctx context.Context, userID, callerSessionID int64) ([]Session, error) {
+	if s == nil || s.repo == nil {
+		return nil, errNilRepository
+	}
+	if userID <= 0 {
+		if callerSessionID > 0 {
+			return nil, ErrSessionRevoked
+		}
+		return nil, ErrNotFound
+	}
+	user, err := s.repo.GetUser(ctx, userID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) && callerSessionID > 0 {
+			return nil, ErrSessionRevoked
+		}
+		return nil, err
+	}
+	if user.Disabled {
+		return nil, ErrDisabled
+	}
+	now := s.now().UTC()
+	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
+	if err != nil {
+		return nil, err
+	}
+	if callerSessionID > 0 {
+		callerAlive := false
+		for _, sess := range sessions {
+			if sess.ID == callerSessionID {
+				callerAlive = true
+				break
+			}
+		}
+		if !callerAlive {
+			return nil, ErrSessionRevoked
+		}
+	}
+	return sessions, nil
 }
 
 // ChangeOwnPassword verifies currentPassword against the user's stored bcrypt
@@ -772,11 +846,13 @@ func (s *Service) ChangeOwnPassword(ctx context.Context, userID int64, currentPa
 }
 
 // ChangeOwnPasswordWithSession verifies currentPassword once, hashes newPassword
-// once, atomically updates the password hash, increments auth_gen, revokes all
-// prior sessions, and mints a replacement session without a third bcrypt pass.
+// once, verifies caller session liveness inside the transaction, atomically
+// updates the password hash, increments auth_gen, revokes all prior sessions,
+// and mints a replacement session without a third bcrypt pass.
 func (s *Service) ChangeOwnPasswordWithSession(
 	ctx context.Context,
 	userID int64,
+	callerSessionID int64,
 	currentPassword, newPassword string,
 	clientName, deviceID, protocol string,
 	ttl time.Duration,
@@ -795,10 +871,22 @@ func (s *Service) ChangeOwnPasswordWithSession(
 	}
 	user, err := s.repo.GetUser(ctx, userID)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) && callerSessionID > 0 {
+			return "", Principal{}, ErrSessionRevoked
+		}
 		return "", Principal{}, err
 	}
 	if user.Disabled {
 		return "", Principal{}, ErrDisabled
+	}
+	if callerSessionID > 0 {
+		alive, lErr := s.isSessionActive(ctx, userID, callerSessionID, s.now().UTC())
+		if lErr != nil {
+			return "", Principal{}, lErr
+		}
+		if !alive {
+			return "", Principal{}, ErrSessionRevoked
+		}
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(currentPassword)); err != nil {
 		return "", Principal{}, ErrUnauthorized
@@ -833,33 +921,64 @@ func (s *Service) ChangeOwnPasswordWithSession(
 	var (
 		updatedUser User
 		createdSess Session
-		revokedIDs  []int64
 	)
 	if rot, ok := s.repo.(passwordSessionRotator); ok {
-		updatedUser, createdSess, revokedIDs, err = rot.UpdatePasswordAndCreateSession(ctx, userID, user.AuthGen, string(hash), nextSess, tokenHash, now)
+		var revokedIDs []int64
+		updatedUser, createdSess, revokedIDs, err = rot.UpdatePasswordAndCreateSession(ctx, userID, callerSessionID, user.AuthGen, string(hash), nextSess, tokenHash, now)
 		if err != nil {
 			return "", Principal{}, err
 		}
+		s.emitPasswordResetRevocation(updatedUser.AuthState(), revokedIDs, now)
 	} else {
+		freshUser, gErr := s.repo.GetUser(ctx, userID)
+		if gErr != nil {
+			if errors.Is(gErr, ErrNotFound) && (callerSessionID > 0 || user.AuthGen > 0) {
+				return "", Principal{}, ErrSessionRevoked
+			}
+			return "", Principal{}, gErr
+		}
+		if freshUser.Disabled {
+			return "", Principal{}, ErrDisabled
+		}
+		if callerSessionID <= 0 && freshUser.AuthGen != user.AuthGen {
+			return "", Principal{}, ErrSessionRevoked
+		}
+		if callerSessionID > 0 {
+			activeSessions, sErr := s.repo.ListUserSessions(ctx, userID, now)
+			if sErr != nil {
+				return "", Principal{}, sErr
+			}
+			alive := false
+			for _, sess := range activeSessions {
+				if sess.ID == callerSessionID {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				return "", Principal{}, ErrSessionRevoked
+			}
+		}
 		st, ids, uErr := s.repo.UpdatePasswordHash(ctx, userID, string(hash), now)
 		if uErr != nil {
 			return "", Principal{}, uErr
 		}
+		// Emit revocation immediately after UpdatePasswordHash commits so old
+		// tokens and media tickets are invalidated even if CreateSession fails.
+		s.emitPasswordResetRevocation(st, ids, now)
 		nextSess.ExpectedAuthGen = st.AuthGen
 		createdSess, err = s.repo.CreateSession(ctx, nextSess, tokenHash)
 		if err != nil {
 			return "", Principal{}, err
 		}
-		updatedUser = user.Clone()
+		updatedUser = freshUser.Clone()
 		updatedUser.PasswordHash = string(hash)
 		updatedUser.AuthGen = st.AuthGen
 		updatedUser.PolicyVersion = st.PolicyVersion
 		updatedUser.Disabled = st.Disabled
 		updatedUser.UpdatedAt = now
-		revokedIDs = ids
 	}
 
-	s.emitPasswordResetRevocation(updatedUser.AuthState(), revokedIDs, now)
 	return rawToken, Principal{
 		User:       updatedUser,
 		SessionID:  createdSess.ID,
@@ -870,26 +989,63 @@ func (s *Service) ChangeOwnPasswordWithSession(
 	}, nil
 }
 
-// RevokeOwnSession revokes sessionID only if it currently belongs to userID.
-func (s *Service) RevokeOwnSession(ctx context.Context, userID, sessionID int64) error {
-	if userID <= 0 || sessionID <= 0 {
+// RevokeOwnSession revokes targetSessionID only after verifying that userID
+// still exists, is not disabled, callerSessionID (when > 0) is active, and
+// targetSessionID belongs to userID.
+func (s *Service) RevokeOwnSession(ctx context.Context, userID, targetSessionID, callerSessionID int64) error {
+	if s == nil || s.repo == nil {
+		return errNilRepository
+	}
+	if userID <= 0 {
+		return ErrSessionRevoked
+	}
+	if targetSessionID <= 0 {
 		return ErrNotFound
 	}
-	sessions, err := s.ListUserSessions(ctx, userID)
+	now := s.now().UTC()
+	if rev, ok := s.repo.(ownSessionRevoker); ok {
+		if err := rev.RevokeOwnSession(ctx, userID, callerSessionID, targetSessionID, now); err != nil {
+			return err
+		}
+		s.applyRevocation(RevocationEntry{
+			Scope:     RevocationSession,
+			TargetID:  targetSessionID,
+			UserID:    userID,
+			ExpiresAt: now.Add(s.revocationTTL),
+		})
+		return nil
+	}
+	user, err := s.repo.GetUser(ctx, userID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrSessionRevoked
+		}
+		return err
+	}
+	if user.Disabled {
+		return ErrDisabled
+	}
+	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
 	if err != nil {
 		return err
 	}
+	callerAlive := callerSessionID <= 0
 	owned := false
 	for _, sess := range sessions {
-		if sess.ID == sessionID {
-			owned = true
-			break
+		if sess.ID == callerSessionID {
+			callerAlive = true
 		}
+		if sess.ID == targetSessionID {
+			owned = true
+		}
+	}
+	if !callerAlive {
+		return ErrSessionRevoked
 	}
 	if !owned {
 		return ErrNotFound
 	}
-	return s.RevokeSession(ctx, sessionID)
+	return s.RevokeSession(ctx, targetSessionID)
 }
 
 const (
@@ -897,26 +1053,8 @@ const (
 	maxUIPrefsBytes = 16 << 10 // 16 KiB
 )
 
-// UpdateOwnPreferences merges user-facing playback and subtitle preferences
-// into users.ui_prefs with strict size bounds and invalidates cached session
-// token views locally and across peers without bumping auth_gen, bumping
-// policy_version, or revoking active media capability tickets.
-func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch map[string]any) (User, error) {
-	if s == nil || s.repo == nil {
-		return User{}, errNilRepository
-	}
-	if userID <= 0 {
-		return User{}, ErrNotFound
-	}
-	user, err := s.repo.GetUser(ctx, userID)
-	if err != nil {
-		return User{}, err
-	}
-	if user.Disabled {
-		return User{}, ErrDisabled
-	}
-
-	merged := cloneMapOrEmpty(user.UIPrefs)
+func mergeAndValidateUIPrefs(existing, patch map[string]any) (map[string]any, error) {
+	merged := cloneMapOrEmpty(existing)
 	for k, v := range patch {
 		key := strings.TrimSpace(k)
 		if key == "" || len(key) > 64 {
@@ -929,20 +1067,78 @@ func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch 
 		merged[key] = v
 	}
 	if len(merged) > maxUIPrefsKeys {
-		return User{}, fmt.Errorf("identity: ui_prefs exceeds maximum key count (%d)", maxUIPrefsKeys)
+		return nil, fmt.Errorf("identity: ui_prefs exceeds maximum key count (%d)", maxUIPrefsKeys)
 	}
 	encoded, err := json.Marshal(merged)
 	if err != nil {
-		return User{}, fmt.Errorf("identity: marshal ui_prefs: %w", err)
+		return nil, fmt.Errorf("identity: marshal ui_prefs: %w", err)
 	}
 	if len(encoded) > maxUIPrefsBytes {
-		return User{}, fmt.Errorf("identity: ui_prefs exceeds maximum size (%d bytes)", maxUIPrefsBytes)
+		return nil, fmt.Errorf("identity: ui_prefs exceeds maximum size (%d bytes)", maxUIPrefsBytes)
 	}
+	return merged, nil
+}
 
+// UpdateOwnPreferences verifies caller session liveness (when callerSessionID > 0),
+// merges user-facing playback and subtitle preferences into users.ui_prefs with
+// strict size bounds, and invalidates cached session token views locally and
+// across peers without bumping auth_gen, bumping policy_version, or revoking
+// active media capability tickets.
+func (s *Service) UpdateOwnPreferences(ctx context.Context, userID, callerSessionID int64, patch map[string]any) (User, error) {
+	if s == nil || s.repo == nil {
+		return User{}, errNilRepository
+	}
+	if userID <= 0 {
+		if callerSessionID > 0 {
+			return User{}, ErrSessionRevoked
+		}
+		return User{}, ErrNotFound
+	}
 	now := s.now().UTC()
-	updated, err := s.repo.UpdateUserUIPrefs(ctx, userID, merged, now)
-	if err != nil {
-		return User{}, err
+	var (
+		updated User
+		err     error
+	)
+	if upd, ok := s.repo.(ownPrefsUpdater); ok {
+		updated, err = upd.UpdateOwnUIPrefs(ctx, userID, callerSessionID, patch, now)
+		if err != nil {
+			return User{}, err
+		}
+	} else {
+		user, gErr := s.repo.GetUser(ctx, userID)
+		if gErr != nil {
+			if errors.Is(gErr, ErrNotFound) && callerSessionID > 0 {
+				return User{}, ErrSessionRevoked
+			}
+			return User{}, gErr
+		}
+		if user.Disabled {
+			return User{}, ErrDisabled
+		}
+		if callerSessionID > 0 {
+			sessions, sErr := s.repo.ListUserSessions(ctx, userID, now)
+			if sErr != nil {
+				return User{}, sErr
+			}
+			alive := false
+			for _, sess := range sessions {
+				if sess.ID == callerSessionID {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				return User{}, ErrSessionRevoked
+			}
+		}
+		merged, mErr := mergeAndValidateUIPrefs(user.UIPrefs, patch)
+		if mErr != nil {
+			return User{}, mErr
+		}
+		updated, err = s.repo.UpdateUserUIPrefs(ctx, userID, merged, now)
+		if err != nil {
+			return User{}, err
+		}
 	}
 	s.applyRevocation(RevocationEntry{
 		Scope:            RevocationUser,
@@ -950,6 +1146,14 @@ func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch 
 		RefreshTokenOnly: true,
 	})
 	return updated, nil
+}
+
+// AuthenticateOptions tunes optional post-credential policy checks performed
+// atomically before a new session is minted.
+type AuthenticateOptions struct {
+	// RequireAdmin rejects authenticated non-admin accounts with ErrAdminRequired
+	// without minting a session or overwriting any existing browser cookie.
+	RequireAdmin bool
 }
 
 // Authenticate verifies username and password via bcrypt, enforces the disabled
@@ -963,6 +1167,17 @@ func (s *Service) Authenticate(
 	username, password, clientName, deviceID, protocol string,
 	ttl time.Duration,
 ) (string, Principal, error) {
+	return s.AuthenticateWithOptions(ctx, username, password, clientName, deviceID, protocol, ttl, AuthenticateOptions{})
+}
+
+// AuthenticateWithOptions verifies username and password and applies opts
+// atomically before creating a new session token.
+func (s *Service) AuthenticateWithOptions(
+	ctx context.Context,
+	username, password, clientName, deviceID, protocol string,
+	ttl time.Duration,
+	opts AuthenticateOptions,
+) (string, Principal, error) {
 	if s == nil || s.repo == nil {
 		return "", Principal{}, errNilRepository
 	}
@@ -970,7 +1185,7 @@ func (s *Service) Authenticate(
 	if username == "" || password == "" {
 		return "", Principal{}, ErrUnauthorized
 	}
-	protocol = strings.TrimSpace(protocol)
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
 	if protocol == "" {
 		protocol = DefaultProtocol
 	}
@@ -992,6 +1207,9 @@ func (s *Service) Authenticate(
 	}
 	if user.Disabled {
 		return "", Principal{}, ErrDisabled
+	}
+	if opts.RequireAdmin && !user.IsAdmin() {
+		return "", Principal{}, ErrAdminRequired
 	}
 
 	// Native Web accounts with bound passkeys enforce passwordless sign-in;
@@ -1019,14 +1237,16 @@ func (s *Service) Authenticate(
 	}
 
 	sess, err := s.repo.CreateSession(ctx, Session{
-		UserID:          user.ID,
-		ExpectedAuthGen: user.AuthGen,
-		ClientName:      clientName,
-		DeviceID:        deviceID,
-		Protocol:        protocol,
-		ExpiresAt:       now.Add(ttl),
-		LastSeenAt:      now,
-		CreatedAt:       now,
+		UserID:            user.ID,
+		ExpectedAuthGen:   user.AuthGen,
+		RequireNoPasskeys: protocol == DefaultProtocol,
+		RequireAdmin:      opts.RequireAdmin,
+		ClientName:        clientName,
+		DeviceID:          deviceID,
+		Protocol:          protocol,
+		ExpiresAt:         now.Add(ttl),
+		LastSeenAt:        now,
+		CreatedAt:         now,
 	}, tokenHash)
 	if err != nil {
 		return "", Principal{}, err

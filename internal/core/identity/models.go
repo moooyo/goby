@@ -12,6 +12,7 @@ import (
 var (
 	ErrUnauthorized       = errors.New("identity: unauthorized")
 	ErrForbidden          = errors.New("identity: forbidden")
+	ErrAdminRequired      = errors.New("identity: administrator privileges required")
 	ErrNotFound           = errors.New("identity: not found")
 	ErrConflict           = errors.New("identity: conflict")
 	ErrDisabled           = errors.New("identity: user disabled")
@@ -138,10 +139,12 @@ func (u User) Clone() User {
 
 // Session represents an authenticated client session backed by auth_sessions.
 type Session struct {
-	ID              int64      `json:"id"`
-	UserID          int64      `json:"user_id"`
-	ExpectedAuthGen int64      `json:"-"`
-	ClientName      string     `json:"client_name"`
+	ID                int64      `json:"id"`
+	UserID            int64      `json:"user_id"`
+	ExpectedAuthGen   int64      `json:"-"`
+	RequireNoPasskeys bool       `json:"-"`
+	RequireAdmin      bool       `json:"-"`
+	ClientName        string     `json:"client_name"`
 	DeviceID        string     `json:"device_id"`
 	Protocol        string     `json:"protocol"`
 	ExpiresAt       time.Time  `json:"expires_at"`

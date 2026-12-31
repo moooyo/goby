@@ -12,6 +12,7 @@ async function install(page: Page) {
     }
     if (pathname === '/api/v1/home') return route.fulfill({ json: { views: [], latest: [], resume: [], next_up: [] } });
     if (pathname === '/api/v1/auth/me/sessions') return route.fulfill({ json: { sessions: [] } });
+    if (pathname === '/api/v1/auth/me/passkeys') return route.fulfill({ json: { passkeys: [] } });
     if (pathname === '/api/v1/playback/capabilities') return route.fulfill({ json: { parallel_limit: 1 } });
     return route.fulfill({ status: 404 });
   });

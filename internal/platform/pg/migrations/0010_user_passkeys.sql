@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS user_passkeys (
     attestation_type   TEXT NOT NULL DEFAULT 'none',
     attestation_format TEXT NOT NULL DEFAULT 'none',
     aaguid             BYTEA NOT NULL DEFAULT ''::bytea,
-    sign_count         BIGINT NOT NULL DEFAULT 0 CHECK (sign_count >= 0),
+    sign_count         BIGINT NOT NULL DEFAULT 0 CHECK (sign_count >= 0 AND sign_count <= 4294967295),
     clone_warning      BOOLEAN NOT NULL DEFAULT FALSE,
     user_present       BOOLEAN NOT NULL DEFAULT TRUE,
     user_verified      BOOLEAN NOT NULL DEFAULT FALSE,

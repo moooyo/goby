@@ -1,7 +1,7 @@
 // Zero-dependency browser WebAuthn Passkey helpers shared by web/player and web/admin.
 
 export function base64UrlToUint8Array(input: string): Uint8Array {
-  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const normalized = input.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
   const padLen = (4 - (normalized.length % 4)) % 4;
   const padded = normalized + '='.repeat(padLen);
   const binary = atob(padded);
@@ -13,10 +13,9 @@ export function base64UrlToUint8Array(input: string): Uint8Array {
 }
 
 export function uint8ArrayToBase64Url(input: ArrayBuffer | ArrayBufferView): string {
-  const bytes =
-    input instanceof ArrayBuffer
-      ? new Uint8Array(input)
-      : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  const bytes = ArrayBuffer.isView(input)
+    ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+    : new Uint8Array(input);
   let binary = '';
   for (let i = 0; i < bytes.length; i += 1) {
     binary += String.fromCharCode(bytes[i]!);
@@ -24,15 +23,70 @@ export function uint8ArrayToBase64Url(input: ArrayBuffer | ArrayBufferView): str
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const NUMERIC_LABEL_RE = /^(?:\d+|0x[0-9a-f]+)$/i;
+
+export function isWebAuthnDomainHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (!host || host.length > 253) {
+    return false;
+  }
+  if (host === 'localhost') {
+    return true;
+  }
+  if (host.startsWith('[') || host.includes(':') || host.startsWith('.') || host.endsWith('.')) {
+    return false;
+  }
+  const labels = host.split('.');
+  if (labels.length < 2) {
+    return false;
+  }
+  for (const label of labels) {
+    if (!DOMAIN_LABEL_RE.test(label)) {
+      return false;
+    }
+  }
+  // Reject dotted-decimal, octal, and hex numeric IPv4 literals (e.g. 127.0.0.1, 127.1, 127.0x1).
+  if (NUMERIC_LABEL_RE.test(labels[labels.length - 1]!)) {
+    return false;
+  }
+  return true;
+}
+
 export function isPasskeySupported(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.PublicKeyCredential !== 'undefined' &&
-    typeof navigator !== 'undefined' &&
-    Boolean(navigator.credentials) &&
-    typeof navigator.credentials.create === 'function' &&
-    typeof navigator.credentials.get === 'function'
-  );
+  if (
+    typeof window === 'undefined' ||
+    typeof window.PublicKeyCredential === 'undefined' ||
+    typeof navigator === 'undefined' ||
+    !navigator.credentials ||
+    typeof navigator.credentials.create !== 'function' ||
+    typeof navigator.credentials.get !== 'function'
+  ) {
+    return false;
+  }
+  if (window.isSecureContext !== true) {
+    return false;
+  }
+  const protocol = window.location?.protocol ?? '';
+  const hostname = (window.location?.hostname ?? '').trim().toLowerCase();
+  if (!isWebAuthnDomainHostname(hostname)) {
+    return false;
+  }
+  if (protocol === 'https:') {
+    return true;
+  }
+  if (protocol === 'http:') {
+    return hostname === 'localhost' || hostname.endsWith('.localhost');
+  }
+  return false;
+}
+
+export function assertPasskeySupported(): void {
+  if (!isPasskeySupported()) {
+    throw Object.assign(new Error('WebAuthn passkeys are not supported in this browser context.'), {
+      name: 'PasskeyUnsupportedError',
+    });
+  }
 }
 
 export function isPasskeyCancelledError(err: unknown): boolean {
@@ -111,6 +165,8 @@ export function prepareCreationOptions(
   const exclude = decodeCredentialDescriptors(src.excludeCredentials);
   if (exclude) {
     publicKey.excludeCredentials = exclude;
+  } else {
+    delete publicKey.excludeCredentials;
   }
   return publicKey;
 }
@@ -129,6 +185,8 @@ export function prepareRequestOptions(
   const allow = decodeCredentialDescriptors(src.allowCredentials);
   if (allow) {
     publicKey.allowCredentials = allow;
+  } else {
+    delete publicKey.allowCredentials;
   }
   return publicKey;
 }
@@ -191,11 +249,7 @@ export async function createPasskeyCredential(
   options: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  if (!isPasskeySupported()) {
-    throw Object.assign(new Error('WebAuthn passkeys are not supported in this browser context.'), {
-      name: 'PasskeyUnsupportedError',
-    });
-  }
+  assertPasskeySupported();
   const publicKey = prepareCreationOptions(options);
   const created = await navigator.credentials.create({ publicKey, signal });
   if (!created || created.type !== 'public-key') {
@@ -208,11 +262,7 @@ export async function getPasskeyCredential(
   options: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  if (!isPasskeySupported()) {
-    throw Object.assign(new Error('WebAuthn passkeys are not supported in this browser context.'), {
-      name: 'PasskeyUnsupportedError',
-    });
-  }
+  assertPasskeySupported();
   const publicKey = prepareRequestOptions(options);
   const assertion = await navigator.credentials.get({ publicKey, signal });
   if (!assertion || assertion.type !== 'public-key') {

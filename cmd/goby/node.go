@@ -308,7 +308,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	nowFn := deps.Now
 	if nowFn == nil {
-		nowFn = func() time.Time { return time.Now().UTC() }
+		nowFn = time.Now
 	}
 	if deps.Pools != nil && !deps.pgDepsFilled {
 		fillPGDependencies(cfg, deps.Pools, nil, &deps)

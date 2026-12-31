@@ -17,7 +17,7 @@ import {
   useQueryCache,
 } from '@goby/shared/queryCache';
 import { RealtimeEventClient, type RealtimeStatus } from '@goby/shared/realtimeEvents';
-import { AdminClient } from './api/adminClient';
+import { AdminApiError, AdminClient } from './api/adminClient';
 import type {
   HealthResponse,
   InitializeSetupResponse,
@@ -87,6 +87,7 @@ const THEME_META_COLOR: Readonly<Record<'dark' | 'light', string>> = {
   light: '#f3f2ee',
 };
 const ADMIN_RECONNECT_INVALIDATION_KEYS = [
+  'auth',
   'health',
   'libraries',
   'jobs',
@@ -145,6 +146,7 @@ function AdminShell() {
   const [setupCheckError, setSetupCheckError] = useState<string | null>(null);
   const [setupCheckNonce, setSetupCheckNonce] = useState(0);
   const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('disconnected');
+  const [sseReconnectNonce, setSseReconnectNonce] = useState(0);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [librariesInitialTab, setLibrariesInitialTab] = useState<
     'libraries' | 'jobs' | 'webhooks' | undefined
@@ -292,26 +294,32 @@ function AdminShell() {
     setAuthNotice('服务器已完成初始化，请使用管理员账户登录。');
   }, []);
 
+  const handleSessionInvalidated = useCallback(
+    (notice?: string) => {
+      client.clearSession();
+      queryCache.clear();
+      setUser(null);
+      setSetupState('ready');
+      setAuthNotice(notice ?? '会话已失效，请重新登录。');
+    },
+    [client, queryCache],
+  );
+
   const handleUnauthorized = useCallback(() => {
-    client.clearSession();
-    queryCache.clear();
-    setUser(null);
-    setSetupState('ready');
-    setAuthNotice('会话已失效，请重新登录。');
-  }, [client, queryCache]);
+    if (!client.hasSession()) {
+      return;
+    }
+    handleSessionInvalidated('会话已失效，请重新登录。');
+  }, [client, handleSessionInvalidated]);
 
   unauthorizedRef.current = handleUnauthorized;
 
   const handleLogout = useCallback(() => {
-    void client
-      .logout()
-      .catch(() => {})
-      .finally(() => {
-        queryCache.clear();
-        setUser(null);
-        setSetupState('ready');
-        setAuthNotice('已安全退出登录。');
-      });
+    queryCache.clear();
+    setUser(null);
+    setSetupState('ready');
+    setAuthNotice('已安全退出登录。');
+    void client.logout().catch(() => {});
   }, [client, queryCache]);
 
   const handleToggleTheme = useCallback(() => {
@@ -333,11 +341,41 @@ function AdminShell() {
       setRealtimeStatus('disconnected');
       return;
     }
+    let active = true;
+    const policyController = new AbortController();
 
     const rt = new RealtimeEventClient({
       getUrl: () => client.getEventsUrl(),
       onStatusChange: setRealtimeStatus,
-      onSessionRevoked: handleUnauthorized,
+      onSessionRevoked: (reason) => {
+        if (!active || !client.hasSession()) {
+          return;
+        }
+        // Non-revoking policy edits (bitrate, library grants) emit policy_updated;
+        // refresh /api/v1/auth/me and only sign out if admin privileges were lost.
+        if (reason === 'policy_updated') {
+          void client
+            .getMe(policyController.signal, { suppressUnauthorized: true })
+            .then((me) => {
+              if (!active || policyController.signal.aborted) return;
+              if (me.user.role !== 'admin') {
+                handleSessionInvalidated('会话已失效，请重新登录。');
+                return;
+              }
+              setUser(me.user);
+              queryCache.invalidateMany(ADMIN_RECONNECT_INVALIDATION_KEYS);
+              setSseReconnectNonce((n) => n + 1);
+            })
+            .catch((err: unknown) => {
+              if (!active || policyController.signal.aborted) return;
+              if (err instanceof AdminApiError && (err.status === 401 || err.status === 403)) {
+                handleSessionInvalidated('会话已失效，请重新登录。');
+              }
+            });
+          return;
+        }
+        handleUnauthorized();
+      },
       onReconnect: () => {
         queryCache.invalidateMany(ADMIN_RECONNECT_INVALIDATION_KEYS);
       },
@@ -367,10 +405,12 @@ function AdminShell() {
     rt.start();
 
     return () => {
+      active = false;
+      policyController.abort();
       unbind();
       rt.stop();
     };
-  }, [client, authenticated, queryCache, handleUnauthorized]);
+  }, [client, authenticated, queryCache, handleSessionInvalidated, handleUnauthorized, sseReconnectNonce]);
 
   // Global Cmd+K / Ctrl+K shortcut for quick admin navigation.
   useEffect(() => {
@@ -682,7 +722,11 @@ function AdminShell() {
                 />
               )}
               {section === 'users' && (
-                <UsersPage client={client} currentUserId={user.id} />
+                <UsersPage
+                  client={client}
+                  currentUserId={user.id}
+                  onSessionInvalidated={handleSessionInvalidated}
+                />
               )}
               {section === 'libraries' && (
                 <LibrariesPage

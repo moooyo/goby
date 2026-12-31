@@ -25,6 +25,9 @@ async function install(page: Page) {
     if (path === '/api/v1/auth/me') {
       return route.fulfill({ json: { session_id: 1, user: { id: 1, username: 'viewer', role: 'user' } } });
     }
+    if (path === '/api/v1/auth/me/passkeys') {
+      return route.fulfill({ json: { passkeys: [] } });
+    }
     if (path === '/api/v1/home') {
       return route.fulfill({ json: { views: [{ id: 1, name: 'Movies', kind: 'movie', item_count: 2 }], latest: [first, second], resume: [], next_up: [] } });
     }
