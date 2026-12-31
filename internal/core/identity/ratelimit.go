@@ -528,19 +528,6 @@ func (l *LoginRateLimiter) AuthenticateWithRateLimit(
 	if l != nil {
 		clientIP = l.ClientIP(r)
 	}
-	return l.AuthenticateWithClientIP(ctx, svc, clientIP, username, password, clientName, deviceID, protocol, ttl)
-}
-
-// AuthenticateWithClientIP enforces failed-login rate limiting using an
-// explicitly resolved canonical clientIP so callers sharing a trusted-proxy
-// resolver across password and Passkey endpoints always key identical IP buckets.
-func (l *LoginRateLimiter) AuthenticateWithClientIP(
-	ctx context.Context,
-	svc *Service,
-	clientIP string,
-	username, password, clientName, deviceID, protocol string,
-	ttl time.Duration,
-) (rawToken string, principal Principal, retryAfter time.Duration, err error) {
 	return l.AuthenticateWithClientIPOptions(ctx, svc, clientIP, username, password, clientName, deviceID, protocol, ttl, AuthenticateOptions{})
 }
 

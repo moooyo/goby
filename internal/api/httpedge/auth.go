@@ -63,11 +63,6 @@ func NewTrustedProxyMatcher(entries []string) TrustedProxyMatcher {
 	return TrustedProxyMatcher{prefixes: identity.ParseTrustedProxyPrefixes(entries)}
 }
 
-// HasPrefixes reports whether any trusted reverse-proxy IPs or CIDRs are configured.
-func (m TrustedProxyMatcher) HasPrefixes() bool {
-	return len(m.prefixes) > 0
-}
-
 // ContainsRequest reports whether r.RemoteAddr belongs to a configured trusted proxy.
 func (m TrustedProxyMatcher) ContainsRequest(r *http.Request) bool {
 	if r == nil || len(m.prefixes) == 0 {

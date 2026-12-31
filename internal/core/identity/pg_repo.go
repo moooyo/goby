@@ -516,40 +516,10 @@ func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, pas
 		return UserAuthState{}, nil, mapPGError(err)
 	}
 
-	// Lock active auth_sessions rows in deterministic ascending id order matching
-	// TouchSessionsBatch so concurrent session touches cannot deadlock (40P01).
-	rows, err := tx.Query(ctx, `
-		WITH locked AS (
-			SELECT id
-			FROM auth_sessions
-			WHERE user_id = $1 AND revoked_at IS NULL
-			ORDER BY id ASC
-			FOR UPDATE
-		)
-		UPDATE auth_sessions s
-		SET revoked_at = $2
-		FROM locked
-		WHERE s.id = locked.id
-		RETURNING s.id`,
-		userID, nowUTC,
-	)
+	revokedIDs, err := revokeActiveSessionsAscInTx(ctx, tx, userID, nowUTC)
 	if err != nil {
-		return UserAuthState{}, nil, mapPGError(err)
-	}
-	var revokedIDs []int64
-	for rows.Next() {
-		var sid int64
-		if err := rows.Scan(&sid); err != nil {
-			rows.Close()
-			return UserAuthState{}, nil, err
-		}
-		revokedIDs = append(revokedIDs, sid)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
 		return UserAuthState{}, nil, err
 	}
-	rows.Close()
 
 	if err := tx.Commit(ctx); err != nil {
 		return UserAuthState{}, nil, mapPGError(err)

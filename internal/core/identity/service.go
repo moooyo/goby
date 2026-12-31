@@ -932,32 +932,6 @@ const (
 	maxUIPrefsBytes = 16 << 10 // 16 KiB
 )
 
-func mergeAndValidateUIPrefs(existing, patch map[string]any) (map[string]any, error) {
-	merged := cloneMapOrEmpty(existing)
-	for k, v := range patch {
-		key := strings.TrimSpace(k)
-		if key == "" || len(key) > 64 {
-			continue
-		}
-		if v == nil {
-			delete(merged, key)
-			continue
-		}
-		merged[key] = v
-	}
-	if len(merged) > maxUIPrefsKeys {
-		return nil, fmt.Errorf("identity: ui_prefs exceeds maximum key count (%d)", maxUIPrefsKeys)
-	}
-	encoded, err := json.Marshal(merged)
-	if err != nil {
-		return nil, fmt.Errorf("identity: marshal ui_prefs: %w", err)
-	}
-	if len(encoded) > maxUIPrefsBytes {
-		return nil, fmt.Errorf("identity: ui_prefs exceeds maximum size (%d bytes)", maxUIPrefsBytes)
-	}
-	return merged, nil
-}
-
 // UpdateOwnPreferences merges user-facing playback and subtitle preferences into
 // users.ui_prefs with strict size bounds and invalidates cached session token
 // views without bumping auth_gen, policy_version, or revoking active media tickets.
@@ -975,10 +949,30 @@ func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch 
 	if user.Disabled {
 		return User{}, ErrDisabled
 	}
-	merged, err := mergeAndValidateUIPrefs(user.UIPrefs, patch)
-	if err != nil {
-		return User{}, err
+
+	merged := cloneMapOrEmpty(user.UIPrefs)
+	for k, v := range patch {
+		key := strings.TrimSpace(k)
+		if key == "" || len(key) > 64 {
+			continue
+		}
+		if v == nil {
+			delete(merged, key)
+			continue
+		}
+		merged[key] = v
 	}
+	if len(merged) > maxUIPrefsKeys {
+		return User{}, fmt.Errorf("identity: ui_prefs exceeds maximum key count (%d)", maxUIPrefsKeys)
+	}
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return User{}, fmt.Errorf("identity: marshal ui_prefs: %w", err)
+	}
+	if len(encoded) > maxUIPrefsBytes {
+		return User{}, fmt.Errorf("identity: ui_prefs exceeds maximum size (%d bytes)", maxUIPrefsBytes)
+	}
+
 	updated, err := s.repo.UpdateUserUIPrefs(ctx, userID, merged, s.now().UTC())
 	if err != nil {
 		return User{}, err
