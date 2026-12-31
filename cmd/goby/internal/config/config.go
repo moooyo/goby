@@ -408,9 +408,6 @@ func (c Config) validateSecurityAndMetadata() error {
 		if strings.ContainsAny(rawOrigin, "\x00\r\n") {
 			return fmt.Errorf("config: GOBY_WEBAUTHN_RP_ORIGINS contains control characters")
 		}
-		if _, _, ok := identity.CanonicalizeWebAuthnOrigin(rawOrigin); !ok {
-			return fmt.Errorf("config: invalid GOBY_WEBAUTHN_RP_ORIGINS entry %q: must be a valid http:// or https:// origin without path, query, or malformed port", rawOrigin)
-		}
 	}
 	if err := identity.ValidateWebAuthnConfig(c.WebAuthnRPID, c.WebAuthnRPOrigins); err != nil {
 		return fmt.Errorf("config: invalid WebAuthn settings: %w", err)

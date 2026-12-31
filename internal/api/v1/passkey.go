@@ -85,17 +85,7 @@ func (h *Handler) resolveWebAuthnRP(r *http.Request) (rpID, origin string) {
 
 func (h *Handler) clientIP(r *http.Request) string {
 	if h.loginLimiter != nil && h.loginLimiter.HasTrustedProxies() {
-		if ip := h.loginLimiter.ClientIP(r); ip != "" {
-			return ip
-		}
-	}
-	if h.trustedProxies.HasPrefixes() {
-		return h.trustedProxies.ClientIP(r)
-	}
-	if h.loginLimiter != nil {
-		if ip := h.loginLimiter.ClientIP(r); ip != "" {
-			return ip
-		}
+		return h.loginLimiter.ClientIP(r)
 	}
 	return h.trustedProxies.ClientIP(r)
 }

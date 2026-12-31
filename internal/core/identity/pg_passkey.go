@@ -181,11 +181,9 @@ func (r *PGRepository) GetPasskeyByCredentialID(ctx context.Context, credentialI
 		return Passkey{}, User{}, errors.New("identity: nil pg pool")
 	}
 	var (
-		pk          Passkey
-		signCount   int64
-		user        User
-		roleStr     string
-		uiPrefsJSON []byte
+		pk        Passkey
+		signCount int64
+		user      User
 	)
 	err := r.pool.QueryRow(ctx, `
 		SELECT
@@ -193,16 +191,7 @@ func (r *PGRepository) GetPasskeyByCredentialID(ctx context.Context, credentialI
 			p.attestation_type, p.attestation_format, p.aaguid,
 			p.sign_count, p.clone_warning, p.user_present, p.user_verified,
 			p.backup_eligible, p.backup_state, p.transports, p.created_at, p.last_used_at,
-			u.id, u.username, u.password_hash, u.role, u.disabled,
-			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
-			u.max_active_sessions, u.allow_transcode, u.allow_download,
-			u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
-			ARRAY(
-				SELECT g.library_id
-				FROM user_library_grants g
-				WHERE g.user_id = u.id
-				ORDER BY g.library_id
-			)
+			u.id, u.username
 		FROM user_passkeys p
 		JOIN users u ON u.id = p.user_id
 		WHERE p.credential_id = $1`,
@@ -212,11 +201,7 @@ func (r *PGRepository) GetPasskeyByCredentialID(ctx context.Context, credentialI
 		&pk.AttestationType, &pk.AttestationFormat, &pk.AAGUID,
 		&signCount, &pk.CloneWarning, &pk.UserPresent, &pk.UserVerified,
 		&pk.BackupEligible, &pk.BackupState, &pk.Transports, &pk.CreatedAt, &pk.LastUsedAt,
-		&user.ID, &user.Username, &user.PasswordHash, &roleStr, &user.Disabled,
-		&user.MaxParentalRating, &user.BlockedTags, &user.MaxBitrateBPS,
-		&user.MaxActiveSessions, &user.AllowTranscode, &user.AllowDownload,
-		&uiPrefsJSON, &user.PolicyVersion, &user.AuthGen, &user.CreatedAt, &user.UpdatedAt,
-		&user.AllowedLibraries,
+		&user.ID, &user.Username,
 	)
 	if err != nil {
 		return Passkey{}, User{}, mapPGError(err)
@@ -228,17 +213,6 @@ func (r *PGRepository) GetPasskeyByCredentialID(ctx context.Context, credentialI
 	pk.SignCount = sc
 	if pk.Transports == nil {
 		pk.Transports = []string{}
-	}
-	user.Role = Role(roleStr)
-	user.UIPrefs, err = unmarshalUIPrefs(uiPrefsJSON)
-	if err != nil {
-		return Passkey{}, User{}, err
-	}
-	if user.BlockedTags == nil {
-		user.BlockedTags = []string{}
-	}
-	if user.AllowedLibraries == nil {
-		user.AllowedLibraries = []int64{}
 	}
 	return pk, user, nil
 }

@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  isPasskeyCancelledError,
+  formatPasskeyLoginError,
+  formatPasswordLoginError,
   isPasskeySupported,
-  isPasskeyUnsupportedError,
 } from '@goby/shared/passkey';
 import gobyIcon from '../assets/goby.svg';
-import { AdminApiError } from '../api/adminClient';
 import type { AdminClient, HealthResponse, LoginResponse } from '../api/adminClient';
 import { AdminIcon } from '../components/AdminIcons';
 
@@ -69,33 +68,7 @@ export function LoginPage({
       onAuthenticated(result);
     } catch (err: unknown) {
       if (controller.signal.aborted || !mountedRef.current) return;
-      if (err instanceof AdminApiError) {
-        if (err.status === 401) {
-          setError('用户名或密码不正确，请重试。');
-        } else if (err.status === 403 && err.code === 'admin_required') {
-          setError('此账户没有服务器管理员权限。');
-        } else if (err.status === 403 && err.code === 'passkey_required') {
-          setError(
-            passkeySupported
-              ? '该账户已启用 Passkey 无密码登录，请点击下方「使用 Passkey 登录」。'
-              : '该账户已启用 Passkey 无密码登录，请通过 HTTPS 域名（或 localhost）在支持 Passkey 的浏览器中打开页面后再登录。',
-          );
-        } else if (err.status === 403 && err.code === 'user_disabled') {
-          setError('该账户已被停用，无法登录。');
-        } else if (err.status === 403 && err.code === 'session_limit_reached') {
-          setError('已达到最大同时登录设备数上限。');
-        } else if (err.status === 429) {
-          setError('登录尝试过于频繁，请稍后再试。');
-        } else if (err.status === 503) {
-          setError('服务器暂不可用，请稍后再试。');
-        } else {
-          setError('登录失败，请稍后重试。');
-        }
-      } else if (err instanceof Error && err.name === 'AbortError') {
-        setError('登录已取消，请重试。');
-      } else {
-        setError('登录失败，请稍后重试。');
-      }
+      setError(formatPasswordLoginError(err, passkeySupported, '登录失败，请稍后重试。'));
     } finally {
       if (loginAbortRef.current === controller) {
         loginAbortRef.current = null;
@@ -120,35 +93,7 @@ export function LoginPage({
       onAuthenticated(result);
     } catch (err: unknown) {
       if (controller.signal.aborted || !mountedRef.current) return;
-      if (isPasskeyCancelledError(err)) {
-        setError('已取消 Passkey 验证。');
-      } else if (isPasskeyUnsupportedError(err)) {
-        setError('当前浏览器或访问地址不支持 Passkey。');
-      } else if (err instanceof AdminApiError) {
-        if (err.status === 400 && /WebAuthn origin/i.test(err.message)) {
-          setError('当前访问地址无法完成 Passkey 验证，请通过 HTTPS 域名（或 localhost）访问。');
-        } else if (err.status === 401 && err.code === 'invalid_challenge') {
-          setError('Passkey 验证已超时或已失效，请重新点击登录。');
-        } else if (err.status === 401) {
-          setError('Passkey 验证未通过，请确认该通行密钥已绑定到此服务器。');
-        } else if (err.status === 403 && err.code === 'admin_required') {
-          setError('此账户没有服务器管理员权限。');
-        } else if (err.status === 403 && err.code === 'passkey_cloned') {
-          setError('检测到该 Passkey 计数器异常（疑似克隆密钥），请联系管理员清除并重新绑定。');
-        } else if (err.status === 403 && err.code === 'user_disabled') {
-          setError('该账户已被停用，无法登录。');
-        } else if (err.status === 403 && err.code === 'session_limit_reached') {
-          setError('已达到最大同时登录设备数上限。');
-        } else if (err.status === 429) {
-          setError('登录尝试过于频繁，请稍后再试。');
-        } else if (err.status === 503) {
-          setError('服务器暂不可用，请稍后再试。');
-        } else {
-          setError('无法完成 Passkey 登录，请稍后重试。');
-        }
-      } else {
-        setError('无法完成 Passkey 登录，请稍后重试。');
-      }
+      setError(formatPasskeyLoginError(err));
     } finally {
       if (loginAbortRef.current === controller) {
         loginAbortRef.current = null;

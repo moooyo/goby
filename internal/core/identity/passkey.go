@@ -188,32 +188,6 @@ func (s *Service) ClearUserPasskeys(ctx context.Context, userID int64) (int64, e
 	return deleted, nil
 }
 
-// AuthenticatePasskey completes a verified WebAuthn Passkey assertion in a
-// single atomic transaction and issues a standard native auth_sessions token.
-func (s *Service) AuthenticatePasskey(
-	ctx context.Context,
-	userID, passkeyID int64,
-	rawSignCount uint32,
-	userPresent, userVerified, backupEligible, backupState bool,
-	clientName, deviceID string,
-	ttl time.Duration,
-) (string, Principal, error) {
-	return s.AuthenticatePasskeyWithOptions(
-		ctx,
-		userID,
-		passkeyID,
-		rawSignCount,
-		userPresent,
-		userVerified,
-		backupEligible,
-		backupState,
-		clientName,
-		deviceID,
-		ttl,
-		AuthenticateOptions{},
-	)
-}
-
 // AuthenticatePasskeyWithOptions completes a verified WebAuthn Passkey assertion
 // with optional post-verification policy checks (such as RequireAdmin).
 func (s *Service) AuthenticatePasskeyWithOptions(
