@@ -26,65 +26,7 @@ func rollbackTx(tx pgx.Tx, committed *bool) {
 	cancel()
 }
 
-func verifyCallerAuthInTx(ctx context.Context, tx pgx.Tx, userID int64, caller PasskeyCallerAuth, nowUTC time.Time) error {
-	if nowUTC.IsZero() {
-		nowUTC = time.Now().UTC()
-	} else {
-		nowUTC = nowUTC.UTC()
-	}
-	var (
-		disabled bool
-		authGen  int64
-	)
-	if err := tx.QueryRow(ctx, `
-		SELECT disabled, auth_gen
-		FROM users
-		WHERE id = $1
-		FOR UPDATE`,
-		userID,
-	).Scan(&disabled, &authGen); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) && (caller.ExpectedAuthGen > 0 || caller.SessionID > 0) {
-			return ErrSessionRevoked
-		}
-		return mapPGError(err)
-	}
-	if disabled {
-		return ErrDisabled
-	}
-	if caller.SessionID > 0 {
-		// Lock the caller's auth_sessions row FOR SHARE (canonical users -> auth_sessions
-		// lock order) so concurrent RevokeSession, logout, ResetPassword, or
-		// ClearUserPasskeysAtomic are observed atomically without falsely rejecting
-		// live sessions when an admin updates policy/library grants (which bump
-		// users.auth_gen without revoking auth_sessions).
-		var (
-			revokedAt *time.Time
-			expiresAt time.Time
-		)
-		if err := tx.QueryRow(ctx, `
-			SELECT revoked_at, expires_at
-			FROM auth_sessions
-			WHERE id = $1 AND user_id = $2
-			FOR SHARE`,
-			caller.SessionID, userID,
-		).Scan(&revokedAt, &expiresAt); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrSessionRevoked
-			}
-			return mapPGError(err)
-		}
-		if revokedAt != nil || !expiresAt.After(nowUTC) {
-			return ErrSessionRevoked
-		}
-		return nil
-	}
-	if caller.ExpectedAuthGen > 0 && authGen != caller.ExpectedAuthGen {
-		return ErrSessionRevoked
-	}
-	return nil
-}
-
-func (r *PGRepository) CreatePasskey(ctx context.Context, pk Passkey, caller PasskeyCallerAuth, now time.Time) (Passkey, error) {
+func (r *PGRepository) CreatePasskey(ctx context.Context, pk Passkey, now time.Time) (Passkey, error) {
 	if r == nil || r.pool == nil {
 		return Passkey{}, errors.New("identity: nil pg pool")
 	}
@@ -119,12 +61,18 @@ func (r *PGRepository) CreatePasskey(ctx context.Context, pk Passkey, caller Pas
 	committed := false
 	defer rollbackTx(tx, &committed)
 
-	// Lock the owning user row and verify account status + caller auth_gen/session
-	// against current server time so expired/revoked sessions cannot slip in a
-	// Passkey after admin recovery or password reset, and concurrent registrations
-	// cannot exceed MaxPasskeysPerUser.
-	if err := verifyCallerAuthInTx(ctx, tx, out.UserID, caller, now); err != nil {
-		return Passkey{}, err
+	var disabled bool
+	if err := tx.QueryRow(ctx, `
+		SELECT disabled
+		FROM users
+		WHERE id = $1
+		FOR UPDATE`,
+		out.UserID,
+	).Scan(&disabled); err != nil {
+		return Passkey{}, mapPGError(err)
+	}
+	if disabled {
+		return Passkey{}, ErrDisabled
 	}
 
 	var count int
@@ -316,28 +264,19 @@ func (r *PGRepository) CompletePasskeyLogin(
 	userPresent, userVerified, backupEligible, backupState bool,
 	session Session,
 	tokenHash []byte,
-) (PasskeyLoginResult, error) {
+) (User, Session, error) {
 	if r == nil || r.pool == nil {
-		return PasskeyLoginResult{}, errors.New("identity: nil pg pool")
+		return User{}, Session{}, errors.New("identity: nil pg pool")
 	}
-	// Run clone detection and quarantine under a bounded non-cancelable context
-	// so an attacker cannot drop TCP mid-flight to evade quarantine or session
-	// revocation; legitimate login writes still abort if caller ctx was canceled.
-	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), passkeyQuarantineTimeout)
-	defer cancel()
 
-	tx, err := r.pool.Begin(opCtx)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return PasskeyLoginResult{}, mapPGError(err)
+		return User{}, Session{}, mapPGError(err)
 	}
 	committed := false
 	defer rollbackTx(tx, &committed)
 
-	// Acquire locks starting with the exclusive users row lock (serializing all
-	// same-user mutations) followed by user_passkeys and auth_sessions (matching
-	// ClearUserPasskeysAtomic; CreatePasskey/DeleteUserPasskey also take users
-	// FOR UPDATE first before checking auth_sessions/user_passkeys).
-	user, err := scanUserWithLibraries(tx.QueryRow(opCtx, `
+	user, err := scanUserWithLibraries(tx.QueryRow(ctx, `
 		SELECT
 			u.id, u.username, u.password_hash, u.role, u.disabled,
 			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
@@ -355,75 +294,43 @@ func (r *PGRepository) CompletePasskeyLogin(
 		userID,
 	))
 	if err != nil {
-		return PasskeyLoginResult{}, err
+		return User{}, Session{}, err
 	}
 
 	var (
 		currentCount int64
 		isCloned     bool
 	)
-	if err := tx.QueryRow(opCtx, `
+	if err := tx.QueryRow(ctx, `
 		SELECT sign_count, clone_warning
 		FROM user_passkeys
 		WHERE id = $1 AND user_id = $2
 		FOR UPDATE`,
 		passkeyID, userID,
 	).Scan(&currentCount, &isCloned); err != nil {
-		return PasskeyLoginResult{}, mapPGError(err)
+		return User{}, Session{}, mapPGError(err)
+	}
+	if isCloned {
+		return User{}, Session{}, ErrPasskeyCloned
 	}
 
-	// Already-quarantined credentials stay rejected without re-bumping auth_gen
-	// or repeatedly terminating clean sessions minted by other Passkeys.
-	if isCloned {
-		return PasskeyLoginResult{User: user}, ErrPasskeyCloned
+	// W3C WebAuthn §7.2: if either stored or reported sign_count is non-zero,
+	// nextSignCount must strictly exceed currentCount.
+	zeroSynced := currentCount == 0 && nextSignCount == 0
+	monotonic := int64(nextSignCount) > currentCount
+	if !zeroSynced && !monotonic {
+		return User{}, Session{}, ErrPasskeyCloned
+	}
+	if user.Disabled {
+		return User{}, Session{}, ErrDisabled
+	}
+	if session.RequireAdmin && !user.IsAdmin() {
+		return User{}, Session{}, ErrAdminRequired
 	}
 
 	nowUTC := session.CreatedAt.UTC()
 	if session.CreatedAt.IsZero() {
 		nowUTC = time.Now().UTC()
-	}
-
-	// W3C WebAuthn §7.2: if either stored or reported sign_count is non-zero,
-	// nextSignCount must strictly exceed currentCount; otherwise quarantine the
-	// credential and revoke active sessions.
-	zeroSynced := currentCount == 0 && nextSignCount == 0
-	monotonic := int64(nextSignCount) > currentCount
-	if !zeroSynced && !monotonic {
-		if _, err := tx.Exec(opCtx, `
-			UPDATE user_passkeys
-			SET clone_warning = TRUE
-			WHERE id = $1`,
-			passkeyID,
-		); err != nil {
-			return PasskeyLoginResult{}, mapPGError(err)
-		}
-		st, revokedIDs, err := revokeUserSessionsInTx(opCtx, tx, userID, nowUTC)
-		if err != nil {
-			return PasskeyLoginResult{}, err
-		}
-		if err := tx.Commit(opCtx); err != nil {
-			return PasskeyLoginResult{}, mapPGError(err)
-		}
-		committed = true
-		return PasskeyLoginResult{
-			User:              user,
-			NewlyQuarantined:  true,
-			AuthState:         st,
-			RevokedSessionIDs: revokedIDs,
-		}, ErrPasskeyCloned
-	}
-
-	if user.Disabled {
-		return PasskeyLoginResult{}, ErrDisabled
-	}
-	if session.RequireAdmin && !user.IsAdmin() {
-		return PasskeyLoginResult{}, ErrAdminRequired
-	}
-
-	// Abort legitimate login before advancing sign_count or persisting a session
-	// if the HTTP client already disconnected.
-	if err := ctx.Err(); err != nil {
-		return PasskeyLoginResult{}, err
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -443,7 +350,7 @@ func (r *PGRepository) CompletePasskeyLogin(
 		backupState,
 		nowUTC,
 	); err != nil {
-		return PasskeyLoginResult{}, mapPGError(err)
+		return User{}, Session{}, mapPGError(err)
 	}
 
 	outSess := session.Clone()
@@ -467,39 +374,21 @@ func (r *PGRepository) CompletePasskeyLogin(
 		outSess.LastSeenAt.UTC(),
 		outSess.CreatedAt.UTC(),
 	).Scan(&outSess.ID, &outSess.CreatedAt); err != nil {
-		return PasskeyLoginResult{}, mapPGError(err)
+		return User{}, Session{}, mapPGError(err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return PasskeyLoginResult{}, mapPGError(err)
+		return User{}, Session{}, mapPGError(err)
 	}
 	committed = true
-	return PasskeyLoginResult{
-		User:    user,
-		Session: outSess,
-	}, nil
+	return user, outSess, nil
 }
 
-func (r *PGRepository) DeleteUserPasskey(ctx context.Context, userID, passkeyID int64, caller PasskeyCallerAuth, now time.Time) error {
+func (r *PGRepository) DeleteUserPasskey(ctx context.Context, userID, passkeyID int64) error {
 	if r == nil || r.pool == nil {
 		return errors.New("identity: nil pg pool")
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return mapPGError(err)
-	}
-	committed := false
-	defer rollbackTx(tx, &committed)
-
-	if err := verifyCallerAuthInTx(ctx, tx, userID, caller, now); err != nil {
-		return err
-	}
-	tag, err := tx.Exec(ctx, `
+	tag, err := r.pool.Exec(ctx, `
 		DELETE FROM user_passkeys
 		WHERE id = $1 AND user_id = $2`,
 		passkeyID, userID,
@@ -510,10 +399,6 @@ func (r *PGRepository) DeleteUserPasskey(ctx context.Context, userID, passkeyID 
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return mapPGError(err)
-	}
-	committed = true
 	return nil
 }
 
@@ -568,25 +453,6 @@ func (r *PGRepository) ClearUserPasskeysAtomic(ctx context.Context, userID int64
 	}
 	committed = true
 	return tag.RowsAffected(), st, revokedIDs, nil
-}
-
-func revokeUserSessionsInTx(ctx context.Context, tx pgx.Tx, userID int64, nowUTC time.Time) (UserAuthState, []int64, error) {
-	var st UserAuthState
-	err := tx.QueryRow(ctx, `
-		UPDATE users
-		SET auth_gen = auth_gen + 1, updated_at = $2
-		WHERE id = $1
-		RETURNING id, auth_gen, disabled, policy_version`,
-		userID, nowUTC,
-	).Scan(&st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion)
-	if err != nil {
-		return UserAuthState{}, nil, mapPGError(err)
-	}
-	revokedIDs, err := revokeActiveSessionsAscInTx(ctx, tx, userID, nowUTC)
-	if err != nil {
-		return UserAuthState{}, nil, err
-	}
-	return st, revokedIDs, nil
 }
 
 func revokeActiveSessionsAscInTx(ctx context.Context, tx pgx.Tx, userID int64, nowUTC time.Time) ([]int64, error) {

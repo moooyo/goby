@@ -208,46 +208,62 @@ func TestLoginRateLimiterPairIPLimitsResetAndConcurrency(t *testing.T) {
 
 	// First 3 failures for (10.0.0.1, alice) are allowed before blocking on 4th attempt.
 	for i := 0; i < 3; i++ {
-		if ok, _ := lim.Allow("10.0.0.1:54321", "Alice"); !ok {
+		att, ok, _ := lim.BeginAttemptTracked("10.0.0.1:54321", "Alice")
+		if !ok {
 			t.Fatalf("attempt %d unexpectedly rate-limited", i+1)
 		}
-		lim.RecordFailure("10.0.0.1:54321", "alice")
+		lim.RecordFailureTracked(att)
 	}
-	if ok, retry := lim.Allow("10.0.0.1:9999", "ALICE"); ok || retry <= 0 {
+	if _, ok, retry := lim.BeginAttemptTracked("10.0.0.1:9999", "ALICE"); ok || retry <= 0 {
 		t.Fatalf("expected rate-limit after 3 failures, got ok=%v retry=%v", ok, retry)
 	}
 
 	// Different username from same IP still allowed until per-IP limit (5) hits.
 	for i := 0; i < 2; i++ {
-		if ok, _ := lim.Allow("10.0.0.1", "bob"); !ok {
+		att, ok, _ := lim.BeginAttemptTracked("10.0.0.1", "bob")
+		if !ok {
 			t.Fatalf("bob attempt %d unexpectedly rate-limited", i+1)
 		}
-		lim.RecordFailure("10.0.0.1", "bob")
+		lim.RecordFailureTracked(att)
 	}
 	// Now 5 total failures from 10.0.0.1 -> even brand-new username charlie is blocked.
-	if ok, retry := lim.Allow("10.0.0.1", "charlie"); ok || retry <= 0 {
+	if _, ok, retry := lim.BeginAttemptTracked("10.0.0.1", "charlie"); ok || retry <= 0 {
 		t.Fatalf("expected per-IP rate-limit after 5 failures, got ok=%v retry=%v", ok, retry)
 	}
 
 	// Different IP is completely unaffected.
-	if ok, _ := lim.Allow("10.0.0.2", "alice"); !ok {
+	if att, ok, _ := lim.BeginAttemptTracked("10.0.0.2", "alice"); !ok {
 		t.Fatalf("different IP should not be rate-limited")
+	} else {
+		lim.EndAttemptTracked(att)
 	}
 
-	// RecordSuccess resets per-(IP, username) failures.
-	lim.RecordFailure("10.0.0.2", "alice")
-	lim.RecordFailure("10.0.0.2", "alice")
-	lim.RecordSuccess("10.0.0.2", "alice")
-	lim.RecordFailure("10.0.0.2", "alice")
-	lim.RecordFailure("10.0.0.2", "alice")
-	if ok, _ := lim.Allow("10.0.0.2", "alice"); !ok {
-		t.Fatalf("RecordSuccess should have cleared prior failures")
+	// RecordSuccessTracked resets per-(IP, username) failures.
+	for i := 0; i < 2; i++ {
+		att, _, _ := lim.BeginAttemptTracked("10.0.0.2", "alice")
+		lim.RecordFailureTracked(att)
+	}
+	if att, ok, _ := lim.BeginAttemptTracked("10.0.0.2", "alice"); !ok {
+		t.Fatalf("expected 3rd attempt allowed before limit")
+	} else {
+		lim.RecordSuccessTracked(att)
+	}
+	for i := 0; i < 2; i++ {
+		att, _, _ := lim.BeginAttemptTracked("10.0.0.2", "alice")
+		lim.RecordFailureTracked(att)
+	}
+	if att, ok, _ := lim.BeginAttemptTracked("10.0.0.2", "alice"); !ok {
+		t.Fatalf("RecordSuccessTracked should have cleared prior failures")
+	} else {
+		lim.EndAttemptTracked(att)
 	}
 
 	// Advancing past window expires all limits.
 	advance(3 * time.Minute)
-	if ok, _ := lim.Allow("10.0.0.1", "alice"); !ok {
+	if att, ok, _ := lim.BeginAttemptTracked("10.0.0.1", "alice"); !ok {
 		t.Fatalf("expected rate-limit window to expire after 3m")
+	} else {
+		lim.EndAttemptTracked(att)
 	}
 
 	// ClientIP ignores X-Forwarded-For and strips port.
@@ -267,10 +283,14 @@ func TestLoginRateLimiterPairIPLimitsResetAndConcurrency(t *testing.T) {
 			for i := 0; i < 100; i++ {
 				ip := "198.51.100." + string(rune('1'+(id+i)%9))
 				user := "u" + string(rune('a'+(i%26)))
-				_, _ = lim.Allow(ip, user)
-				lim.RecordFailure(ip, user)
+				att, ok, _ := lim.BeginAttemptTracked(ip, user)
+				if !ok {
+					continue
+				}
 				if i%7 == 0 {
-					lim.RecordSuccess(ip, user)
+					lim.RecordSuccessTracked(att)
+				} else {
+					lim.RecordFailureTracked(att)
 				}
 			}
 		}(g)
@@ -314,18 +334,23 @@ func TestLoginRateLimiterTrustedProxiesAndRingSlotSafety(t *testing.T) {
 		t.Fatalf("untrusted peer ClientIP = %q, want 198.51.100.77", got)
 	}
 
-	// 2. Stale ring slot left by RecordSuccess must NEVER evict a re-inserted active entry.
-	lim.RecordFailure("203.0.113.1", "bob")
-	lim.RecordSuccess("203.0.113.1", "bob")
+	// 2. Stale ring slot left by RecordSuccessTracked must NEVER evict a re-inserted active entry.
+	a1, _, _ := lim.BeginAttemptTracked("203.0.113.1", "bob")
+	lim.RecordFailureTracked(a1)
+	a2, _, _ := lim.BeginAttemptTracked("203.0.113.1", "bob")
+	lim.RecordSuccessTracked(a2)
 	// Re-insert bob (new ring slot), then fill remaining slots to wrap ring back over bob's old slot.
-	lim.RecordFailure("203.0.113.1", "bob")
-	lim.RecordFailure("203.0.113.1", "bob")
-	if ok, _ := lim.Allow("203.0.113.1", "bob"); ok {
+	b1, _, _ := lim.BeginAttemptTracked("203.0.113.1", "bob")
+	lim.RecordFailureTracked(b1)
+	b2, _, _ := lim.BeginAttemptTracked("203.0.113.1", "bob")
+	lim.RecordFailureTracked(b2)
+	if _, ok, _ := lim.BeginAttemptTracked("203.0.113.1", "bob"); ok {
 		t.Fatalf("bob should be rate-limited after 2 failures")
 	}
 	// Trigger a single wrap on bob's shard without exceeding cap of active entries.
-	lim.RecordFailure("203.0.113.2", "other")
-	if ok, _ := lim.Allow("203.0.113.1", "bob"); ok {
+	o1, _, _ := lim.BeginAttemptTracked("203.0.113.2", "other")
+	lim.RecordFailureTracked(o1)
+	if _, ok, _ := lim.BeginAttemptTracked("203.0.113.1", "bob"); ok {
 		t.Fatalf("stale ring slot prematurely evicted active rate-limit entry for bob")
 	}
 }
@@ -345,7 +370,7 @@ func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing
 	}
 
 	// 1. Concurrent bcrypt TOCTOU burst bypass protection:
-	// 50 parallel goroutines call Allow before ANY RecordFailure completes.
+	// 50 parallel goroutines call BeginAttemptTracked before ANY RecordFailureTracked completes.
 	// With MaxFailuresPerPair=3, strictly 3 must be admitted and 47 denied.
 	burstLim := NewLoginRateLimiter(LoginRateLimiterConfig{
 		MaxFailuresPerPair: 3,
@@ -366,7 +391,7 @@ func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing
 		go func() {
 			defer wg.Done()
 			<-startCh
-			if ok, retry := burstLim.Allow("198.51.100.50", "victim"); ok {
+			if _, ok, retry := burstLim.BeginAttemptTracked("198.51.100.50", "victim"); ok {
 				allowed.Add(1)
 			} else if retry > 0 {
 				denied.Add(1)
@@ -380,21 +405,23 @@ func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing
 		t.Fatalf("concurrent burst allowed=%d denied=%d, want 3 and %d", allowed.Load(), denied.Load(), totalParallel-3)
 	}
 
-	// Explicit BeginAttempt / EndAttempt releases in-flight slot immediately.
-	if ok, _ := burstLim.BeginAttempt("198.51.100.51", "carol"); !ok {
-		t.Fatal("expected BeginAttempt for carol allowed")
+	// Explicit BeginAttemptTracked / EndAttemptTracked releases in-flight slot immediately.
+	att, ok, _ := burstLim.BeginAttemptTracked("198.51.100.51", "carol")
+	if !ok {
+		t.Fatal("expected BeginAttemptTracked for carol allowed")
 	}
-	burstLim.EndAttempt("198.51.100.51", "carol")
+	burstLim.EndAttemptTracked(att)
 	for i := 0; i < 3; i++ {
-		if ok, _ := burstLim.BeginAttempt("198.51.100.51", "carol"); !ok {
-			t.Fatalf("expected BeginAttempt %d allowed after EndAttempt release", i+1)
+		att, ok, _ := burstLim.BeginAttemptTracked("198.51.100.51", "carol")
+		if !ok {
+			t.Fatalf("expected BeginAttemptTracked %d allowed after EndAttemptTracked release", i+1)
 		}
-		burstLim.EndAttempt("198.51.100.51", "carol")
+		burstLim.EndAttemptTracked(att)
 	}
 
 	// Auto-expiry of unclosed in-flight probes after InFlightTTL.
 	advance(3 * time.Second)
-	if ok, _ := burstLim.Allow("198.51.100.50", "victim"); !ok {
+	if _, ok, _ := burstLim.BeginAttemptTracked("198.51.100.50", "victim"); !ok {
 		t.Fatal("expected unrecorded in-flight reservations to expire after InFlightTTL")
 	}
 
@@ -413,9 +440,11 @@ func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing
 	victimKey := "p:" + victimIP + "\x00" + victimUser
 	victimShard := rlShardIndex(victimKey)
 
-	evictLim.RecordFailure(victimIP, victimUser)
-	evictLim.RecordFailure(victimIP, victimUser)
-	if ok, _ := evictLim.Allow(victimIP, victimUser); ok {
+	v1, _, _ := evictLim.BeginAttemptTracked(victimIP, victimUser)
+	evictLim.RecordFailureTracked(v1)
+	v2, _, _ := evictLim.BeginAttemptTracked(victimIP, victimUser)
+	evictLim.RecordFailureTracked(v2)
+	if _, ok, _ := evictLim.BeginAttemptTracked(victimIP, victimUser); ok {
 		t.Fatal("expected victim to be actively locked out")
 	}
 
@@ -427,7 +456,8 @@ func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing
 		if rlShardIndex("p:"+candIP+"\x00"+candUser) != victimShard {
 			continue
 		}
-		evictLim.RecordFailure(candIP, candUser)
+		f, _, _ := evictLim.BeginAttemptTracked(candIP, candUser)
+		evictLim.RecordFailureTracked(f)
 		flooded++
 	}
 	if flooded < 25 {
@@ -435,7 +465,7 @@ func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing
 	}
 
 	// Victim MUST remain locked out and shard size MUST stay bounded <= 4.
-	if ok, _ := evictLim.Allow(victimIP, victimUser); ok {
+	if _, ok, _ := evictLim.BeginAttemptTracked(victimIP, victimUser); ok {
 		t.Fatal("single-failure flood evicted actively locked-out victim entry!")
 	}
 	sh := &evictLim.shards[victimShard]

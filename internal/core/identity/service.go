@@ -426,18 +426,6 @@ type passwordSessionRotator interface {
 	UpdatePasswordAndCreateSession(ctx context.Context, userID int64, callerSessionID int64, expectedAuthGen int64, passwordHash string, session Session, tokenHash []byte, now time.Time) (User, Session, []int64, error)
 }
 
-type ownSessionRevoker interface {
-	RevokeOwnSession(ctx context.Context, userID int64, callerSessionID int64, targetSessionID int64, now time.Time) error
-}
-
-type ownPrefsUpdater interface {
-	UpdateOwnUIPrefs(ctx context.Context, userID int64, callerSessionID int64, patch map[string]any, now time.Time) (User, error)
-}
-
-type sessionLivenessChecker interface {
-	IsSessionActive(ctx context.Context, userID int64, sessionID int64, now time.Time) (bool, error)
-}
-
 // WarmRevocations loads exceptional UserAuthState snapshots and recently
 // revoked sessions into the in-memory RevocationCache at startup.
 func (s *Service) WarmRevocations(ctx context.Context) error {
@@ -755,67 +743,6 @@ func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session
 	return s.repo.ListUserSessions(ctx, userID, s.now().UTC())
 }
 
-func (s *Service) isSessionActive(ctx context.Context, userID, sessionID int64, now time.Time) (bool, error) {
-	if sessionID <= 0 {
-		return true, nil
-	}
-	if chk, ok := s.repo.(sessionLivenessChecker); ok {
-		return chk.IsSessionActive(ctx, userID, sessionID, now)
-	}
-	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
-	if err != nil {
-		return false, err
-	}
-	for _, sess := range sessions {
-		if sess.ID == sessionID {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// ListOwnSessions returns all non-revoked, unexpired sessions for an active
-// (non-disabled) user after verifying callerSessionID liveness (when > 0).
-func (s *Service) ListOwnSessions(ctx context.Context, userID, callerSessionID int64) ([]Session, error) {
-	if s == nil || s.repo == nil {
-		return nil, errNilRepository
-	}
-	if userID <= 0 {
-		if callerSessionID > 0 {
-			return nil, ErrSessionRevoked
-		}
-		return nil, ErrNotFound
-	}
-	user, err := s.repo.GetUser(ctx, userID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) && callerSessionID > 0 {
-			return nil, ErrSessionRevoked
-		}
-		return nil, err
-	}
-	if user.Disabled {
-		return nil, ErrDisabled
-	}
-	now := s.now().UTC()
-	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
-	if err != nil {
-		return nil, err
-	}
-	if callerSessionID > 0 {
-		callerAlive := false
-		for _, sess := range sessions {
-			if sess.ID == callerSessionID {
-				callerAlive = true
-				break
-			}
-		}
-		if !callerAlive {
-			return nil, ErrSessionRevoked
-		}
-	}
-	return sessions, nil
-}
-
 // ChangeOwnPassword verifies currentPassword against the user's stored bcrypt
 // hash before updating to newPassword, incrementing auth_gen, and revoking all
 // prior sessions for security.
@@ -878,15 +805,6 @@ func (s *Service) ChangeOwnPasswordWithSession(
 	}
 	if user.Disabled {
 		return "", Principal{}, ErrDisabled
-	}
-	if callerSessionID > 0 {
-		alive, lErr := s.isSessionActive(ctx, userID, callerSessionID, s.now().UTC())
-		if lErr != nil {
-			return "", Principal{}, lErr
-		}
-		if !alive {
-			return "", Principal{}, ErrSessionRevoked
-		}
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(currentPassword)); err != nil {
 		return "", Principal{}, ErrUnauthorized
@@ -989,63 +907,24 @@ func (s *Service) ChangeOwnPasswordWithSession(
 	}, nil
 }
 
-// RevokeOwnSession revokes targetSessionID only after verifying that userID
-// still exists, is not disabled, callerSessionID (when > 0) is active, and
-// targetSessionID belongs to userID.
-func (s *Service) RevokeOwnSession(ctx context.Context, userID, targetSessionID, callerSessionID int64) error {
+// RevokeOwnSession revokes targetSessionID if it belongs to userID.
+func (s *Service) RevokeOwnSession(ctx context.Context, userID, targetSessionID int64) error {
 	if s == nil || s.repo == nil {
 		return errNilRepository
 	}
-	if userID <= 0 {
-		return ErrSessionRevoked
-	}
-	if targetSessionID <= 0 {
+	if userID <= 0 || targetSessionID <= 0 {
 		return ErrNotFound
 	}
-	now := s.now().UTC()
-	if rev, ok := s.repo.(ownSessionRevoker); ok {
-		if err := rev.RevokeOwnSession(ctx, userID, callerSessionID, targetSessionID, now); err != nil {
-			return err
-		}
-		s.applyRevocation(RevocationEntry{
-			Scope:     RevocationSession,
-			TargetID:  targetSessionID,
-			UserID:    userID,
-			ExpiresAt: now.Add(s.revocationTTL),
-		})
-		return nil
-	}
-	user, err := s.repo.GetUser(ctx, userID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return ErrSessionRevoked
-		}
-		return err
-	}
-	if user.Disabled {
-		return ErrDisabled
-	}
-	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
+	sessions, err := s.repo.ListUserSessions(ctx, userID, s.now().UTC())
 	if err != nil {
 		return err
 	}
-	callerAlive := callerSessionID <= 0
-	owned := false
 	for _, sess := range sessions {
-		if sess.ID == callerSessionID {
-			callerAlive = true
-		}
 		if sess.ID == targetSessionID {
-			owned = true
+			return s.RevokeSession(ctx, targetSessionID)
 		}
 	}
-	if !callerAlive {
-		return ErrSessionRevoked
-	}
-	if !owned {
-		return ErrNotFound
-	}
-	return s.RevokeSession(ctx, targetSessionID)
+	return ErrNotFound
 }
 
 const (
@@ -1079,66 +958,30 @@ func mergeAndValidateUIPrefs(existing, patch map[string]any) (map[string]any, er
 	return merged, nil
 }
 
-// UpdateOwnPreferences verifies caller session liveness (when callerSessionID > 0),
-// merges user-facing playback and subtitle preferences into users.ui_prefs with
-// strict size bounds, and invalidates cached session token views locally and
-// across peers without bumping auth_gen, bumping policy_version, or revoking
-// active media capability tickets.
-func (s *Service) UpdateOwnPreferences(ctx context.Context, userID, callerSessionID int64, patch map[string]any) (User, error) {
+// UpdateOwnPreferences merges user-facing playback and subtitle preferences into
+// users.ui_prefs with strict size bounds and invalidates cached session token
+// views without bumping auth_gen, policy_version, or revoking active media tickets.
+func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch map[string]any) (User, error) {
 	if s == nil || s.repo == nil {
 		return User{}, errNilRepository
 	}
 	if userID <= 0 {
-		if callerSessionID > 0 {
-			return User{}, ErrSessionRevoked
-		}
 		return User{}, ErrNotFound
 	}
-	now := s.now().UTC()
-	var (
-		updated User
-		err     error
-	)
-	if upd, ok := s.repo.(ownPrefsUpdater); ok {
-		updated, err = upd.UpdateOwnUIPrefs(ctx, userID, callerSessionID, patch, now)
-		if err != nil {
-			return User{}, err
-		}
-	} else {
-		user, gErr := s.repo.GetUser(ctx, userID)
-		if gErr != nil {
-			if errors.Is(gErr, ErrNotFound) && callerSessionID > 0 {
-				return User{}, ErrSessionRevoked
-			}
-			return User{}, gErr
-		}
-		if user.Disabled {
-			return User{}, ErrDisabled
-		}
-		if callerSessionID > 0 {
-			sessions, sErr := s.repo.ListUserSessions(ctx, userID, now)
-			if sErr != nil {
-				return User{}, sErr
-			}
-			alive := false
-			for _, sess := range sessions {
-				if sess.ID == callerSessionID {
-					alive = true
-					break
-				}
-			}
-			if !alive {
-				return User{}, ErrSessionRevoked
-			}
-		}
-		merged, mErr := mergeAndValidateUIPrefs(user.UIPrefs, patch)
-		if mErr != nil {
-			return User{}, mErr
-		}
-		updated, err = s.repo.UpdateUserUIPrefs(ctx, userID, merged, now)
-		if err != nil {
-			return User{}, err
-		}
+	user, err := s.repo.GetUser(ctx, userID)
+	if err != nil {
+		return User{}, err
+	}
+	if user.Disabled {
+		return User{}, ErrDisabled
+	}
+	merged, err := mergeAndValidateUIPrefs(user.UIPrefs, patch)
+	if err != nil {
+		return User{}, err
+	}
+	updated, err := s.repo.UpdateUserUIPrefs(ctx, userID, merged, s.now().UTC())
+	if err != nil {
+		return User{}, err
 	}
 	s.applyRevocation(RevocationEntry{
 		Scope:            RevocationUser,

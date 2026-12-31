@@ -223,13 +223,10 @@ export class PlayerApiClient extends GobyNativeClient {
   }
 
   override async logout(signal?: AbortSignal): Promise<void> {
-    const hadAuth = this.http.hasAuth();
-    const token = this.getToken();
-    this.setSession(null);
-    if (!hadAuth) {
-      return;
-    }
-    await this.dispatchTrackedLogout(token, signal);
+    this.session = null;
+    this.changingPasswordSessionId = null;
+    emitSessionChanged();
+    await super.logout(signal);
   }
 
   override async getMe(

@@ -1399,7 +1399,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	}
 
 	// Update Alice's UI preferences on nodeA.
-	updated, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, 0, map[string]any{
+	updated, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, map[string]any{
 		"preferred_audio_lang": "jpn",
 		"preferred_sub_lang":   "zho",
 		"auto_play_next":       false,
@@ -1461,7 +1461,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	}
 
 	// Clearing a key with nil also preserves AuthGen/PolicyVersion and refreshes peer cache.
-	cleared, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, 0, map[string]any{"preferred_sub_lang": nil})
+	cleared, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, map[string]any{"preferred_sub_lang": nil})
 	if err != nil {
 		t.Fatalf("UpdateOwnPreferences clear key: %v", err)
 	}
@@ -1482,7 +1482,7 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 	if _, err := standalone.ResolveToken(ctx, aliceTok1); err != nil {
 		t.Fatalf("standalone ResolveToken warm: %v", err)
 	}
-	if _, err := standalone.UpdateOwnPreferences(ctx, alice.ID, 0, map[string]any{"theme": "oled"}); err != nil {
+	if _, err := standalone.UpdateOwnPreferences(ctx, alice.ID, map[string]any{"theme": "oled"}); err != nil {
 		t.Fatalf("standalone UpdateOwnPreferences: %v", err)
 	}
 	pLocal, err := standalone.ResolveToken(ctx, aliceTok1)

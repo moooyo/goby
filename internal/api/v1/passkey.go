@@ -5,167 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 )
-
-const (
-	passkeyLoginBeginLimit  = 20
-	passkeyLoginBeginWindow = time.Minute
-	passkeyRegBeginLimit    = 20
-	passkeyRegBeginWindow   = 5 * time.Minute
-	passkeyBeginShards      = 16
-	passkeyBeginShardCap    = 256 // 16 * 256 = 4096 total buckets
-)
-
-type passkeyBeginBucket struct {
-	timestamps []int64
-	ringPos    int
-}
-
-type passkeyBeginShard struct {
-	mu      sync.Mutex
-	entries map[string]*passkeyBeginBucket
-	ring    [passkeyBeginShardCap]string
-	head    int
-}
-
-type passkeyBeginLimiter struct {
-	limit  int
-	window time.Duration
-	now    func() time.Time
-	epoch  time.Time
-	shards [passkeyBeginShards]passkeyBeginShard
-}
-
-func newPasskeyBeginLimiter(limit int, window time.Duration, nowFn func() time.Time) *passkeyBeginLimiter {
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	l := &passkeyBeginLimiter{
-		limit:  limit,
-		window: window,
-		now:    nowFn,
-		epoch:  nowFn(),
-	}
-	for i := range l.shards {
-		l.shards[i].entries = make(map[string]*passkeyBeginBucket)
-	}
-	return l
-}
-
-func (l *passkeyBeginLimiter) nowMonoNS() int64 {
-	return l.now().Sub(l.epoch).Nanoseconds()
-}
-
-func passkeyBeginShardIdx(key string) int {
-	var h uint32 = 2166136261
-	for i := 0; i < len(key); i++ {
-		h ^= uint32(key[i])
-		h *= 16777619
-	}
-	return int(h & (passkeyBeginShards - 1))
-}
-
-func (l *passkeyBeginLimiter) Allow(key string) (bool, time.Duration) {
-	if l == nil || l.limit <= 0 || l.window <= 0 {
-		return true, 0
-	}
-	key = strings.TrimSpace(key)
-	if key == "" {
-		key = "unknown"
-	}
-
-	sh := &l.shards[passkeyBeginShardIdx(key)]
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-
-	nowNS := l.nowMonoNS()
-	cutoff := nowNS - l.window.Nanoseconds()
-
-	if b, ok := sh.entries[key]; ok {
-		b.timestamps = pruneUnixNS(b.timestamps, cutoff)
-		if len(b.timestamps) >= l.limit {
-			retryNS := (b.timestamps[0] + l.window.Nanoseconds()) - nowNS
-			if retryNS < int64(time.Second) {
-				retryNS = int64(time.Second)
-			}
-			return false, time.Duration(retryNS)
-		}
-		b.timestamps = append(b.timestamps, nowNS)
-		return true, 0
-	}
-
-	slot := l.allocateSlotLocked(sh, cutoff)
-	sh.ring[slot] = key
-	sh.entries[key] = &passkeyBeginBucket{
-		timestamps: []int64{nowNS},
-		ringPos:    slot,
-	}
-	return true, 0
-}
-
-func (l *passkeyBeginLimiter) allocateSlotLocked(sh *passkeyBeginShard, cutoff int64) int {
-	const n = passkeyBeginShardCap
-	firstNonLimited := -1
-	for offset := 0; offset < n; offset++ {
-		idx := (sh.head + offset) % n
-		oldKey := sh.ring[idx]
-		if oldKey == "" {
-			sh.head = (idx + 1) % n
-			return idx
-		}
-		oldEnt, exists := sh.entries[oldKey]
-		if !exists || oldEnt.ringPos != idx {
-			sh.ring[idx] = ""
-			sh.head = (idx + 1) % n
-			return idx
-		}
-		oldEnt.timestamps = pruneUnixNS(oldEnt.timestamps, cutoff)
-		if len(oldEnt.timestamps) == 0 {
-			delete(sh.entries, oldKey)
-			sh.ring[idx] = ""
-			sh.head = (idx + 1) % n
-			return idx
-		}
-		if firstNonLimited < 0 && len(oldEnt.timestamps) < l.limit {
-			firstNonLimited = idx
-		}
-	}
-
-	chosen := sh.head
-	if firstNonLimited >= 0 {
-		chosen = firstNonLimited
-	}
-	if oldKey := sh.ring[chosen]; oldKey != "" {
-		if oldEnt, exists := sh.entries[oldKey]; exists && oldEnt.ringPos == chosen {
-			delete(sh.entries, oldKey)
-		}
-	}
-	sh.head = (chosen + 1) % n
-	return chosen
-}
-
-func pruneUnixNS(ts []int64, cutoff int64) []int64 {
-	i := 0
-	for i < len(ts) && ts[i] <= cutoff {
-		i++
-	}
-	if i == 0 {
-		return ts
-	}
-	n := copy(ts, ts[i:])
-	return ts[:n]
-}
 
 func isEmptyJSONValue(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
@@ -267,22 +115,6 @@ func (h *Handler) handleBeginPasskeyLogin(_ http.ResponseWriter, r *http.Request
 			).WithHeader("Retry-After", strconv.Itoa(secs))
 		}
 	}
-	if full, retryAfter := h.webAuthn.LoginPoolFullForIP(clientIP); full {
-		secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
-		return PasskeyChallengeResponse{}, httpedge.NewError(
-			http.StatusTooManyRequests,
-			"rate_limited",
-			"too many active passkey login ceremonies; please try again later",
-		).WithHeader("Retry-After", strconv.Itoa(secs))
-	}
-	if ok, retryAfter := h.passkeyLoginBeginLimiter.Allow(identity.PasskeyIPBucket(clientIP)); !ok {
-		secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
-		return PasskeyChallengeResponse{}, httpedge.NewError(
-			http.StatusTooManyRequests,
-			"rate_limited",
-			"too many passkey login requests; please try again later",
-		).WithHeader("Retry-After", strconv.Itoa(secs))
-	}
 
 	rpID, origin := h.resolveWebAuthnRP(r)
 	challengeID, options, err := h.webAuthn.BeginLogin(rpID, origin, clientIP)
@@ -345,31 +177,6 @@ func (h *Handler) handleFinishPasskeyLogin(w http.ResponseWriter, r *http.Reques
 				h.loginLimiter.EndAttemptTracked(ipAttempt)
 			}
 		}
-		var cloneErr *identity.PasskeyClonedError
-		if errors.As(err, &cloneErr) {
-			effectiveRP := cloneErr.RPID
-			if effectiveRP == "" {
-				effectiveRP = rpID
-			}
-			slog.Warn(
-				"passkey clone detected during login",
-				"client_ip", clientIP,
-				"rp_id", effectiveRP,
-				"user_id", cloneErr.UserID,
-				"username", cloneErr.Username,
-				"passkey_id", cloneErr.PasskeyID,
-			)
-			if h.auditor != nil {
-				h.auditor(
-					w,
-					r,
-					identity.Principal{User: identity.User{ID: cloneErr.UserID, Username: cloneErr.Username}},
-					"auth.passkey_cloned",
-					fmt.Sprintf("passkey:%d", cloneErr.PasskeyID),
-					http.StatusForbidden,
-				)
-			}
-		}
 		return LoginResponse{}, mapPasskeyLoginError(err)
 	}
 	if h.loginLimiter != nil {
@@ -388,7 +195,7 @@ func (h *Handler) handleListOwnPasskeys(_ http.ResponseWriter, r *http.Request, 
 	if h.identity == nil {
 		return PasskeysResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
-	passkeys, err := h.identity.ListOwnPasskeys(r.Context(), principal.User.ID, principal.SessionID)
+	passkeys, err := h.identity.ListUserPasskeys(r.Context(), principal.User.ID)
 	if err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
 			return PasskeysResponse{}, httpedge.Unauthorized("session has been revoked")
@@ -406,25 +213,8 @@ func (h *Handler) handleBeginPasskeyRegistration(_ http.ResponseWriter, r *http.
 	if h.webAuthn == nil || h.identity == nil {
 		return PasskeyChallengeResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
-	if full, retryAfter := h.webAuthn.RegisterPoolFullForUser(principal.User.ID); full {
-		secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
-		return PasskeyChallengeResponse{}, httpedge.NewError(
-			http.StatusTooManyRequests,
-			"rate_limited",
-			"too many active passkey registration ceremonies; please try again later",
-		).WithHeader("Retry-After", strconv.Itoa(secs))
-	}
-	userKey := strconv.FormatInt(principal.User.ID, 10)
-	if ok, retryAfter := h.passkeyRegBeginLimiter.Allow(userKey); !ok {
-		secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
-		return PasskeyChallengeResponse{}, httpedge.NewError(
-			http.StatusTooManyRequests,
-			"rate_limited",
-			"too many passkey registration requests; please try again later",
-		).WithHeader("Retry-After", strconv.Itoa(secs))
-	}
 	rpID, origin := h.resolveWebAuthnRP(r)
-	challengeID, options, err := h.webAuthn.BeginRegistration(r.Context(), principal.User, principal.SessionID, rpID, origin)
+	challengeID, options, err := h.webAuthn.BeginRegistration(r.Context(), principal.User, rpID, origin)
 	if err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
 			return PasskeyChallengeResponse{}, httpedge.Unauthorized("session has been revoked")
@@ -448,10 +238,6 @@ func (h *Handler) handleFinishPasskeyRegistration(_ http.ResponseWriter, r *http
 	created, err := h.webAuthn.FinishRegistration(
 		r.Context(),
 		principal.User,
-		identity.PasskeyCallerAuth{
-			ExpectedAuthGen: principal.User.AuthGen,
-			SessionID:       principal.SessionID,
-		},
 		req.ChallengeID,
 		req.Name,
 		req.Credential,
@@ -472,11 +258,7 @@ func (h *Handler) handleDeleteOwnPasskey(_ http.ResponseWriter, r *http.Request,
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid passkeyId")
 	}
-	caller := identity.PasskeyCallerAuth{
-		ExpectedAuthGen: principal.User.AuthGen,
-		SessionID:       principal.SessionID,
-	}
-	if err := h.identity.DeleteOwnPasskey(r.Context(), principal.User.ID, passkeyID, caller); err != nil {
+	if err := h.identity.DeleteOwnPasskey(r.Context(), principal.User.ID, passkeyID); err != nil {
 		return httpedge.NoBody{}, mapPasskeyRegistrationError(err)
 	}
 	return httpedge.NoBody{}, nil
@@ -518,9 +300,6 @@ func mapPasskeyLoginError(err error) error {
 	}
 }
 
-// mapPasskeyRegistrationError maps errors on authenticated /auth/me/passkeys/*
-// routes so ceremony/attestation errors return 400 Bad Request rather than 401
-// Unauthorized (which is reserved strictly for invalid bearer/cookie sessions).
 func mapPasskeyRegistrationError(err error) error {
 	switch {
 	case errors.Is(err, context.Canceled):

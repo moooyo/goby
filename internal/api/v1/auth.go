@@ -224,14 +224,14 @@ func (h *Handler) handleUpdateOwnPreferences(_ http.ResponseWriter, r *http.Requ
 	if req.UIPrefs == nil {
 		return MeResponse{}, httpedge.BadRequest("ui_prefs object is required")
 	}
-	updated, err := h.identity.UpdateOwnPreferences(r.Context(), principal.User.ID, principal.SessionID, req.UIPrefs)
+	updated, err := h.identity.UpdateOwnPreferences(r.Context(), principal.User.ID, req.UIPrefs)
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):
 			return MeResponse{}, err
 		case errors.Is(err, identity.ErrDisabled):
 			return MeResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
-		case errors.Is(err, identity.ErrSessionRevoked), errors.Is(err, identity.ErrNotFound):
+		case errors.Is(err, identity.ErrNotFound):
 			return MeResponse{}, httpedge.Unauthorized("session is no longer active")
 		case isUIPrefsValidationError(err):
 			return MeResponse{}, httpedge.BadRequest(err.Error())
@@ -257,14 +257,12 @@ func isUIPrefsValidationError(err error) bool {
 }
 
 func (h *Handler) handleListOwnSessions(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (UserSessionsResponse, error) {
-	sessions, err := h.identity.ListOwnSessions(r.Context(), principal.User.ID, principal.SessionID)
+	sessions, err := h.identity.ListUserSessions(r.Context(), principal.User.ID)
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):
 			return UserSessionsResponse{}, err
-		case errors.Is(err, identity.ErrDisabled):
-			return UserSessionsResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
-		case errors.Is(err, identity.ErrSessionRevoked), errors.Is(err, identity.ErrNotFound):
+		case errors.Is(err, identity.ErrNotFound):
 			return UserSessionsResponse{}, httpedge.Unauthorized("session is no longer active")
 		default:
 			return UserSessionsResponse{}, httpedge.InternalError("failed to list user sessions")
@@ -294,14 +292,10 @@ func (h *Handler) handleRevokeOwnSession(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
 	}
-	if err := h.identity.RevokeOwnSession(r.Context(), principal.User.ID, sessionID, principal.SessionID); err != nil {
+	if err := h.identity.RevokeOwnSession(r.Context(), principal.User.ID, sessionID); err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):
 			return httpedge.NoBody{}, err
-		case errors.Is(err, identity.ErrSessionRevoked):
-			return httpedge.NoBody{}, httpedge.Unauthorized("session is no longer active")
-		case errors.Is(err, identity.ErrDisabled):
-			return httpedge.NoBody{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
 		case errors.Is(err, identity.ErrNotFound):
 			return httpedge.NoBody{}, httpedge.NotFound("session not found")
 		default:

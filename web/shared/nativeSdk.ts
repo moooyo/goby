@@ -49,7 +49,6 @@ export class NativeApiError extends ApiError {
 export class GobyNativeClient {
   protected readonly http: HttpClient;
   readonly v1: OperationCaller<V1Operations>;
-  protected pendingLogout: Promise<void> | null = null;
 
   // Bound 1-to-1 /api/v1 operations
   readonly getSeriesSeasons: OpById<V1Operations, 'listSeriesSeasons'>;
@@ -145,33 +144,6 @@ export class GobyNativeClient {
     this.http.sendJsonKeepalive(V1_OPERATION_SPECS.reportPlaybackProgress.path, payload);
   }
 
-  protected trackLogoutPromise(req: Promise<unknown>): void {
-    const settled = req.then(
-      () => undefined,
-      () => undefined,
-    );
-    const prev = this.pendingLogout;
-    const combined = (
-      prev ? Promise.all([prev, settled]).then(() => undefined) : settled
-    ).finally(() => {
-      if (this.pendingLogout === combined) {
-        this.pendingLogout = null;
-      }
-    });
-    this.pendingLogout = combined;
-  }
-
-  protected async waitForPendingLogout(signal?: AbortSignal): Promise<void> {
-    while (this.pendingLogout) {
-      if (signal?.aborted) {
-        const err = new Error('The operation was aborted.');
-        err.name = 'AbortError';
-        throw err;
-      }
-      await this.pendingLogout;
-    }
-  }
-
   protected async authenticate(
     username: string,
     password: string,
@@ -180,18 +152,11 @@ export class GobyNativeClient {
     signal?: AbortSignal,
   ): Promise<LoginResponse> {
     const startEpoch = this.http.getAuthEpoch();
-    await this.waitForPendingLogout(signal);
-    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      const err = new Error('The operation was aborted.');
-      err.name = 'AbortError';
-      throw err;
-    }
     const res = await this.v1('loginNative', {
       body: { username, password, client_name: clientName, device_id: deviceId },
       options: { signal, anonymous: true },
     });
     if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      await this.revokeTransientSession(res.access_token);
       const err = new Error('The operation was aborted.');
       err.name = 'AbortError';
       throw err;
@@ -205,22 +170,6 @@ export class GobyNativeClient {
       body: {},
       options: { signal, anonymous: true },
     });
-  }
-
-  protected async revokeTransientSession(accessToken: string): Promise<void> {
-    if (!accessToken) {
-      return;
-    }
-    const req = this.v1('logoutNative', {
-      options: {
-        anonymous: true,
-        suppressUnauthorized: true,
-        keepalive: true,
-        headers: { Authorization: `Bearer ${accessToken}` },
-      },
-    });
-    this.trackLogoutPromise(req);
-    await req.catch(() => {});
   }
 
   protected async finishPasskeyAuthenticate(
@@ -237,12 +186,6 @@ export class GobyNativeClient {
       err.name = 'AbortError';
       throw err;
     }
-    await this.waitForPendingLogout(signal);
-    if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      const err = new Error('The operation was aborted.');
-      err.name = 'AbortError';
-      throw err;
-    }
     const res = await this.v1('finishPasskeyLogin', {
       body: {
         challenge_id: challengeId,
@@ -253,7 +196,6 @@ export class GobyNativeClient {
       options: { signal, anonymous: true },
     });
     if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      await this.revokeTransientSession(res.access_token);
       const err = new Error('The operation was aborted.');
       err.name = 'AbortError';
       throw err;
@@ -285,8 +227,15 @@ export class GobyNativeClient {
     });
   }
 
-  protected dispatchTrackedLogout(token: string | null, signal?: AbortSignal): Promise<void> {
-    const req = this.v1('logoutNative', {
+  async logout(signal?: AbortSignal): Promise<void> {
+    const hadAuth = this.http.hasAuth();
+    const token = this.http.getToken();
+    this.http.setToken(null);
+    this.http.setCookieAuth(false);
+    if (!hadAuth) {
+      return;
+    }
+    await this.v1('logoutNative', {
       options: {
         signal,
         anonymous: true,
@@ -295,21 +244,6 @@ export class GobyNativeClient {
         ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
       },
     });
-    this.trackLogoutPromise(req);
-    return req.then(() => undefined);
-  }
-
-  async logout(signal?: AbortSignal): Promise<void> {
-    const hadAuth = this.http.hasAuth();
-    const token = this.http.getToken();
-    // Clear local credentials before awaiting network so a slow logout never
-    // wipes out a newer session established while the request is in flight.
-    this.http.setToken(null);
-    this.http.setCookieAuth(false);
-    if (!hadAuth) {
-      return;
-    }
-    await this.dispatchTrackedLogout(token, signal);
   }
 
   async changeOwnPassword(
@@ -323,7 +257,6 @@ export class GobyNativeClient {
       options: { signal },
     });
     if (signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      await this.revokeTransientSession(res.access_token);
       const err = new Error('The operation was aborted.');
       err.name = 'AbortError';
       throw err;

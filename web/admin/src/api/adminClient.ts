@@ -104,7 +104,6 @@ export class AdminClient {
   private readonly http: HttpClient;
   readonly admin: OperationCaller<AdminV1Operations>;
   readonly v1: OperationCaller<V1Operations>;
-  private pendingLogout: Promise<void> | null = null;
 
   // Concise bound 1-to-1 operations (with positive-ID validation where required)
   readonly getSetupStatus: OpNoArgs<AdminV1Operations, 'getSetupStatus'>;
@@ -230,61 +229,12 @@ export class AdminClient {
     }
   }
 
-  private trackLogoutPromise(req: Promise<unknown>): void {
-    const settled = req.then(
-      () => undefined,
-      () => undefined,
-    );
-    const prev = this.pendingLogout;
-    const combined = (
-      prev ? Promise.all([prev, settled]).then(() => undefined) : settled
-    ).finally(() => {
-      if (this.pendingLogout === combined) {
-        this.pendingLogout = null;
-      }
-    });
-    this.pendingLogout = combined;
-  }
-
-  private async revokeTransientSession(accessToken: string): Promise<void> {
-    if (!accessToken) {
-      return;
-    }
-    const req = this.v1('logoutNative', {
-      options: {
-        anonymous: true,
-        suppressUnauthorized: true,
-        keepalive: true,
-        headers: { Authorization: `Bearer ${accessToken}` },
-      },
-    });
-    this.trackLogoutPromise(req);
-    await req.catch(() => {});
-  }
-
-  private async waitForPendingLogout(signal?: AbortSignal): Promise<void> {
-    while (this.pendingLogout) {
-      if (signal?.aborted) {
-        const err = new Error('The operation was aborted.');
-        err.name = 'AbortError';
-        throw err;
-      }
-      await this.pendingLogout;
-    }
-  }
-
   async login(
     username: string,
     password: string,
     opts: { clientName?: string; deviceId?: string; signal?: AbortSignal } = {},
   ): Promise<LoginResponse> {
     const startEpoch = this.http.getAuthEpoch();
-    await this.waitForPendingLogout(opts.signal);
-    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      const err = new Error('The operation was aborted.');
-      err.name = 'AbortError';
-      throw err;
-    }
     const res = await this.v1('loginNative', {
       body: {
         username: username.trim(),
@@ -296,7 +246,6 @@ export class AdminClient {
       options: { signal: opts.signal, anonymous: true },
     });
     if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      await this.revokeTransientSession(res.access_token);
       const err = new Error('The operation was aborted.');
       err.name = 'AbortError';
       throw err;
@@ -326,12 +275,6 @@ export class AdminClient {
       err.name = 'AbortError';
       throw err;
     }
-    await this.waitForPendingLogout(opts.signal);
-    if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      const err = new Error('The operation was aborted.');
-      err.name = 'AbortError';
-      throw err;
-    }
     const res = await this.v1('finishPasskeyLogin', {
       body: {
         challenge_id: challenge.challenge_id,
@@ -343,7 +286,6 @@ export class AdminClient {
       options: { signal: opts.signal, anonymous: true },
     });
     if (opts.signal?.aborted || this.http.getAuthEpoch() !== startEpoch) {
-      await this.revokeTransientSession(res.access_token);
       const err = new Error('The operation was aborted.');
       err.name = 'AbortError';
       throw err;
@@ -356,13 +298,11 @@ export class AdminClient {
   async logout(): Promise<void> {
     const hadAuth = this.http.hasAuth();
     const token = this.http.getToken();
-    // Clear local credentials before awaiting network so a slow logout never
-    // wipes out a newer admin session established while logoutNative is in flight.
     this.clearSession();
     if (!hadAuth) {
       return;
     }
-    const req = this.v1('logoutNative', {
+    await this.v1('logoutNative', {
       options: {
         anonymous: true,
         suppressUnauthorized: true,
@@ -370,8 +310,6 @@ export class AdminClient {
         ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
       },
     });
-    this.trackLogoutPromise(req);
-    await req;
   }
 
   async initializeSetup(req: InitializeSetupRequest): Promise<InitializeSetupResponse> {

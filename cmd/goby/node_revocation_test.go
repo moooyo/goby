@@ -599,7 +599,7 @@ func TestNodeOnRevocationDetachesPlaybackAndCompute(t *testing.T) {
 
 	// 5. UpdateOwnPreferences (RefreshTokenOnly) and EnableUser must NOT detach active playback.
 	startLive(alice.ID, aliceP7.SessionID, 1007, 8)
-	if _, err := node.Identity().UpdateOwnPreferences(ctx, alice.ID, aliceP7.SessionID, map[string]any{"subtitle_scale": 1.1}); err != nil {
+	if _, err := node.Identity().UpdateOwnPreferences(ctx, alice.ID, map[string]any{"subtitle_scale": 1.1}); err != nil {
 		t.Fatalf("UpdateOwnPreferences: %v", err)
 	}
 	if err := node.Identity().EnableUser(ctx, alice.ID); err != nil {

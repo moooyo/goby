@@ -42,36 +42,6 @@ func newPasskeyMemRepo() *passkeyMemRepo {
 	}
 }
 
-func (r *passkeyMemRepo) checkCallerLocked(userID int64, caller identity.PasskeyCallerAuth, now time.Time) error {
-	u, ok := r.users[userID]
-	if !ok {
-		if caller.ExpectedAuthGen > 0 || caller.SessionID > 0 {
-			return identity.ErrSessionRevoked
-		}
-		return identity.ErrNotFound
-	}
-	if u.Disabled {
-		return identity.ErrDisabled
-	}
-	if caller.SessionID > 0 {
-		active := false
-		for _, s := range r.sessions {
-			if s.ID == caller.SessionID && s.UserID == userID && s.RevokedAt == nil && s.ExpiresAt.After(now) {
-				active = true
-				break
-			}
-		}
-		if !active {
-			return identity.ErrSessionRevoked
-		}
-		return nil
-	}
-	if caller.ExpectedAuthGen > 0 && u.AuthGen != caller.ExpectedAuthGen {
-		return identity.ErrSessionRevoked
-	}
-	return nil
-}
-
 func (r *passkeyMemRepo) CreateSession(ctx context.Context, s identity.Session, tokenHash []byte) (identity.Session, error) {
 	if s.RequireNoPasskeys {
 		has, err := r.HasUserPasskeys(ctx, s.UserID)
@@ -85,7 +55,7 @@ func (r *passkeyMemRepo) CreateSession(ctx context.Context, s identity.Session, 
 	return r.memAuthRepo.CreateSession(ctx, s, tokenHash)
 }
 
-func (r *passkeyMemRepo) CreatePasskey(_ context.Context, pk identity.Passkey, caller identity.PasskeyCallerAuth, now time.Time) (identity.Passkey, error) {
+func (r *passkeyMemRepo) CreatePasskey(_ context.Context, pk identity.Passkey, now time.Time) (identity.Passkey, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if now.IsZero() {
@@ -94,8 +64,12 @@ func (r *passkeyMemRepo) CreatePasskey(_ context.Context, pk identity.Passkey, c
 	if pk.CreatedAt.IsZero() {
 		pk.CreatedAt = now.UTC()
 	}
-	if err := r.checkCallerLocked(pk.UserID, caller, now.UTC()); err != nil {
-		return identity.Passkey{}, err
+	u, ok := r.users[pk.UserID]
+	if !ok {
+		return identity.Passkey{}, identity.ErrNotFound
+	}
+	if u.Disabled {
+		return identity.Passkey{}, identity.ErrDisabled
 	}
 	r.pkMu.Lock()
 	defer r.pkMu.Unlock()
@@ -189,47 +163,36 @@ func (r *passkeyMemRepo) CompletePasskeyLogin(
 	userPresent, userVerified, backupEligible, backupState bool,
 	session identity.Session,
 	tokenHash []byte,
-) (identity.PasskeyLoginResult, error) {
+) (identity.User, identity.Session, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pkMu.Lock()
 	defer r.pkMu.Unlock()
 	u, ok := r.users[userID]
 	if !ok {
-		return identity.PasskeyLoginResult{}, identity.ErrNotFound
+		return identity.User{}, identity.Session{}, identity.ErrNotFound
 	}
 	pk, ok := r.passkeys[passkeyID]
 	if !ok || pk.UserID != userID {
-		return identity.PasskeyLoginResult{}, identity.ErrNotFound
+		return identity.User{}, identity.Session{}, identity.ErrNotFound
 	}
 	if pk.CloneWarning {
-		return identity.PasskeyLoginResult{User: u.Clone()}, identity.ErrPasskeyCloned
-	}
-	nowUTC := session.CreatedAt.UTC()
-	if nowUTC.IsZero() {
-		nowUTC = time.Now().UTC()
+		return identity.User{}, identity.Session{}, identity.ErrPasskeyCloned
 	}
 	zeroSynced := pk.SignCount == 0 && nextSignCount == 0
 	monotonic := nextSignCount > pk.SignCount
 	if !zeroSynced && !monotonic {
-		pk.CloneWarning = true
-		r.passkeys[passkeyID] = pk
-		st, revokedIDs, err := r.revokeUserSessionsLocked(userID, nowUTC)
-		if err != nil {
-			return identity.PasskeyLoginResult{}, err
-		}
-		return identity.PasskeyLoginResult{
-			User:              u.Clone(),
-			NewlyQuarantined:  true,
-			AuthState:         st,
-			RevokedSessionIDs: revokedIDs,
-		}, identity.ErrPasskeyCloned
+		return identity.User{}, identity.Session{}, identity.ErrPasskeyCloned
 	}
 	if u.Disabled {
-		return identity.PasskeyLoginResult{}, identity.ErrDisabled
+		return identity.User{}, identity.Session{}, identity.ErrDisabled
 	}
 	if session.RequireAdmin && !u.IsAdmin() {
-		return identity.PasskeyLoginResult{}, identity.ErrAdminRequired
+		return identity.User{}, identity.Session{}, identity.ErrAdminRequired
+	}
+	nowUTC := session.CreatedAt.UTC()
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
 	}
 	pk.SignCount = nextSignCount
 	pk.UserPresent = userPresent
@@ -246,18 +209,10 @@ func (r *passkeyMemRepo) CompletePasskeyLogin(
 	outSess.UserID = userID
 	outSess.CreatedAt = nowUTC
 	r.sessions[string(tokenHash)] = outSess
-	return identity.PasskeyLoginResult{
-		User:    u.Clone(),
-		Session: outSess,
-	}, nil
+	return u.Clone(), outSess, nil
 }
 
-func (r *passkeyMemRepo) DeleteUserPasskey(_ context.Context, userID, passkeyID int64, caller identity.PasskeyCallerAuth, now time.Time) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.checkCallerLocked(userID, caller, now.UTC()); err != nil {
-		return err
-	}
+func (r *passkeyMemRepo) DeleteUserPasskey(_ context.Context, userID, passkeyID int64) error {
 	r.pkMu.Lock()
 	defer r.pkMu.Unlock()
 	pk, ok := r.passkeys[passkeyID]

@@ -32,7 +32,6 @@ const (
 	defaultMaxPasskeyRegPerUser      = 8
 	maxPasskeyNameRunes              = 64
 	passkeyChallengeIDBytes          = 32
-	passkeyQuarantineTimeout         = 5 * time.Second
 )
 
 // Sentinel errors specific to WebAuthn Passkey ceremonies.
@@ -43,29 +42,7 @@ var (
 	ErrSessionRevoked          = errors.New("identity: caller session revoked or superseded")
 )
 
-// PasskeyCallerAuth carries the authenticated caller's expected auth_gen and
-// session ID so Passkey mutations verify inside the database transaction that
-// the caller's session was not revoked concurrently (e.g. by admin recovery or
-// password reset). Zero fields skip the respective check for non-session callers.
-type PasskeyCallerAuth struct {
-	ExpectedAuthGen int64
-	SessionID       int64
-}
-
-// PasskeyClonedError wraps ErrPasskeyCloned with identifying context for
-// security logs and audit trails.
-type PasskeyClonedError struct {
-	UserID    int64
-	Username  string
-	PasskeyID int64
-	RPID      string
-}
-
-func (e *PasskeyClonedError) Error() string { return ErrPasskeyCloned.Error() }
-func (e *PasskeyClonedError) Unwrap() error { return ErrPasskeyCloned }
-
-// PasskeyRateLimitError wraps ErrRateLimited with the exact remaining window
-// until the oldest active challenge slot expires.
+// PasskeyRateLimitError wraps ErrRateLimited with a retry-after window.
 type PasskeyRateLimitError struct {
 	RetryAfter time.Duration
 }
@@ -73,22 +50,10 @@ type PasskeyRateLimitError struct {
 func (e *PasskeyRateLimitError) Error() string { return ErrRateLimited.Error() }
 func (e *PasskeyRateLimitError) Unwrap() error { return ErrRateLimited }
 
-// PasskeyLoginResult captures the atomic outcome of a Passkey login
-// transaction, returning either the fresh User + newly created Session on
-// success or quarantine + revocation metadata when a credential first
-// transitions into clone quarantine.
-type PasskeyLoginResult struct {
-	User              User
-	Session           Session
-	NewlyQuarantined  bool
-	AuthState         UserAuthState
-	RevokedSessionIDs []int64
-}
-
 // PasskeyRepository is an optional Repository extension for persisting WebAuthn
 // Passkey credentials in PostgreSQL or in-memory test stores.
 type PasskeyRepository interface {
-	CreatePasskey(ctx context.Context, pk Passkey, caller PasskeyCallerAuth, now time.Time) (Passkey, error)
+	CreatePasskey(ctx context.Context, pk Passkey, now time.Time) (Passkey, error)
 	ListUserPasskeys(ctx context.Context, userID int64) ([]Passkey, error)
 	GetPasskeyByCredentialID(ctx context.Context, credentialID []byte) (Passkey, User, error)
 	HasUserPasskeys(ctx context.Context, userID int64) (bool, error)
@@ -99,8 +64,8 @@ type PasskeyRepository interface {
 		userPresent, userVerified, backupEligible, backupState bool,
 		session Session,
 		tokenHash []byte,
-	) (PasskeyLoginResult, error)
-	DeleteUserPasskey(ctx context.Context, userID, passkeyID int64, caller PasskeyCallerAuth, now time.Time) error
+	) (User, Session, error)
+	DeleteUserPasskey(ctx context.Context, userID, passkeyID int64) error
 	ClearUserPasskeysAtomic(ctx context.Context, userID int64, now time.Time) (int64, UserAuthState, []int64, error)
 }
 
@@ -131,66 +96,29 @@ func (s *Service) HasUserPasskeys(ctx context.Context, userID int64) (bool, erro
 	return pkRepo.HasUserPasskeys(ctx, userID)
 }
 
-// ListUserPasskeys returns all bound Passkeys for userID (for admin inspection,
-// including disabled accounts). It verifies that the target user exists before
-// checking PasskeyRepository availability so callers consistently get
-// ErrNotFound for unknown user IDs.
+// ListUserPasskeys returns all bound Passkeys for userID. It verifies that the
+// target user exists before checking PasskeyRepository availability so callers
+// consistently receive ErrNotFound for unknown user IDs.
 func (s *Service) ListUserPasskeys(ctx context.Context, userID int64) ([]Passkey, error) {
-	_, passkeys, err := s.listUserPasskeysWithUser(ctx, userID, false, 0)
-	return passkeys, err
-}
-
-// ListOwnPasskeys returns all bound Passkeys for an active (non-disabled) user
-// after verifying callerSessionID liveness (when > 0).
-func (s *Service) ListOwnPasskeys(ctx context.Context, userID, callerSessionID int64) ([]Passkey, error) {
-	_, passkeys, err := s.listUserPasskeysWithUser(ctx, userID, true, callerSessionID)
-	return passkeys, err
-}
-
-func (s *Service) listUserPasskeysWithUser(ctx context.Context, userID int64, requireActive bool, callerSessionID int64) (User, []Passkey, error) {
 	if s == nil || s.repo == nil {
-		return User{}, nil, errNilRepository
+		return nil, errNilRepository
 	}
 	if userID <= 0 {
-		if callerSessionID > 0 {
-			return User{}, nil, ErrSessionRevoked
-		}
-		return User{}, nil, ErrNotFound
+		return nil, ErrNotFound
 	}
-	user, err := s.repo.GetUser(ctx, userID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) && callerSessionID > 0 {
-			return User{}, nil, ErrSessionRevoked
-		}
-		return User{}, nil, err
-	}
-	if requireActive && user.Disabled {
-		return User{}, nil, ErrDisabled
-	}
-	if callerSessionID > 0 {
-		alive, lErr := s.isSessionActive(ctx, userID, callerSessionID, s.now().UTC())
-		if lErr != nil {
-			return User{}, nil, lErr
-		}
-		if !alive {
-			return User{}, nil, ErrSessionRevoked
-		}
+	if _, err := s.repo.GetUser(ctx, userID); err != nil {
+		return nil, err
 	}
 	pkRepo, err := s.passkeyRepo()
 	if err != nil {
-		return User{}, nil, err
+		return nil, err
 	}
-	passkeys, err := pkRepo.ListUserPasskeys(ctx, userID)
-	if err != nil {
-		return User{}, nil, err
-	}
-	return user, passkeys, nil
+	return pkRepo.ListUserPasskeys(ctx, userID)
 }
 
-// CreateUserPasskey persists a verified Passkey for pk.UserID.
-// PGRepository atomically locks the user row to verify account status and
-// caller auth_gen / active session liveness BEFORE enforcing MaxPasskeysPerUser.
-func (s *Service) CreateUserPasskey(ctx context.Context, pk Passkey, caller PasskeyCallerAuth) (Passkey, error) {
+// CreateUserPasskey persists a verified Passkey for pk.UserID, enforcing
+// account active state and MaxPasskeysPerUser atomically.
+func (s *Service) CreateUserPasskey(ctx context.Context, pk Passkey) (Passkey, error) {
 	pkRepo, err := s.passkeyRepo()
 	if err != nil {
 		return Passkey{}, err
@@ -205,7 +133,7 @@ func (s *Service) CreateUserPasskey(ctx context.Context, pk Passkey, caller Pass
 	} else {
 		pk.CreatedAt = pk.CreatedAt.UTC()
 	}
-	return pkRepo.CreatePasskey(ctx, pk, caller, now)
+	return pkRepo.CreatePasskey(ctx, pk, now)
 }
 
 // GetPasskeyByCredentialID resolves a Passkey and its owning User by raw
@@ -221,10 +149,9 @@ func (s *Service) GetPasskeyByCredentialID(ctx context.Context, credentialID []b
 	return pkRepo.GetPasskeyByCredentialID(ctx, credentialID)
 }
 
-// DeleteOwnPasskey removes a Passkey owned by userID after verifying caller
-// auth_gen / session liveness atomically. Removing the user's last Passkey
-// automatically restores password login on the native Web edge.
-func (s *Service) DeleteOwnPasskey(ctx context.Context, userID, passkeyID int64, caller PasskeyCallerAuth) error {
+// DeleteOwnPasskey removes a Passkey owned by userID. Removing the user's last
+// Passkey automatically restores password login on the native Web edge.
+func (s *Service) DeleteOwnPasskey(ctx context.Context, userID, passkeyID int64) error {
 	pkRepo, err := s.passkeyRepo()
 	if err != nil {
 		return err
@@ -232,7 +159,7 @@ func (s *Service) DeleteOwnPasskey(ctx context.Context, userID, passkeyID int64,
 	if userID <= 0 || passkeyID <= 0 {
 		return ErrNotFound
 	}
-	return pkRepo.DeleteUserPasskey(ctx, userID, passkeyID, caller, s.now().UTC())
+	return pkRepo.DeleteUserPasskey(ctx, userID, passkeyID)
 }
 
 // ClearUserPasskeys atomically deletes all bound Passkeys for userID, bumps
@@ -262,10 +189,7 @@ func (s *Service) ClearUserPasskeys(ctx context.Context, userID int64) (int64, e
 }
 
 // AuthenticatePasskey completes a verified WebAuthn Passkey assertion in a
-// single atomic transaction: evaluating monotonic sign_count, clone quarantine
-// + session revocation (on first transition, even for disabled accounts),
-// disabled account policy, and issuing a standard native auth_sessions token
-// and Principal without ever advancing sign_count for a failed login.
+// single atomic transaction and issues a standard native auth_sessions token.
 func (s *Service) AuthenticatePasskey(
 	ctx context.Context,
 	userID, passkeyID int64,
@@ -314,7 +238,7 @@ func (s *Service) AuthenticatePasskeyWithOptions(
 	}
 
 	nowUTC := s.now().UTC()
-	res, err := pkRepo.CompletePasskeyLogin(
+	user, sess, err := pkRepo.CompletePasskeyLogin(
 		ctx,
 		userID,
 		passkeyID,
@@ -339,33 +263,22 @@ func (s *Service) AuthenticatePasskeyWithOptions(
 		if errors.Is(err, ErrNotFound) {
 			return "", Principal{}, ErrUnauthorized
 		}
-		if errors.Is(err, ErrPasskeyCloned) {
-			if res.NewlyQuarantined {
-				s.emitPasswordResetRevocation(res.AuthState, res.RevokedSessionIDs, nowUTC)
-			}
-			return "", Principal{}, &PasskeyClonedError{
-				UserID:    res.User.ID,
-				Username:  res.User.Username,
-				PasskeyID: passkeyID,
-			}
-		}
 		return "", Principal{}, err
 	}
 
 	return rawToken, Principal{
-		User:       res.User,
-		SessionID:  res.Session.ID,
-		Protocol:   res.Session.Protocol,
-		DeviceID:   res.Session.DeviceID,
-		ClientName: res.Session.ClientName,
-		ExpiresAt:  res.Session.ExpiresAt,
+		User:       user,
+		SessionID:  sess.ID,
+		Protocol:   sess.Protocol,
+		DeviceID:   sess.DeviceID,
+		ClientName: sess.ClientName,
+		ExpiresAt:  sess.ExpiresAt,
 	}, nil
 }
 
 // PasskeyIPBucket normalizes a client IP into a rate-limit/challenge bucket
-// key: IPv4 addresses keep /32 precision, IPv6 addresses are masked to /64 so a
-// single host cannot cycle /128 addresses to exhaust challenge pools, and empty
-// or unparseable values share the "unknown" bucket instead of bypassing caps.
+// key: IPv4 addresses keep /32 precision, IPv6 addresses are masked to /64, and
+// empty or unparseable values share the "unknown" bucket.
 func PasskeyIPBucket(rawIP string) string {
 	ip := normalizeClientIP(rawIP)
 	if ip == "" {
@@ -383,55 +296,37 @@ func PasskeyIPBucket(rawIP string) string {
 }
 
 // CanonicalizeWebAuthnOrigin validates an http:// or https:// WebAuthn origin
-// (rejecting paths, queries, fragments, userinfo, control chars, leading-zero
-// ports, and out-of-range ports) and returns its canonical lowercase origin
-// (with default :443/:80 stripped) and lowercase hostname.
+// (rejecting paths, queries, fragments, userinfo, percent-encoding, and invalid
+// ports) and returns its canonical lowercase origin and hostname.
 func CanonicalizeWebAuthnOrigin(rawOrigin string) (canonical, host string, ok bool) {
-	// Reject ASCII control characters, spaces, non-ASCII bytes (including
-	// Unicode whitespace such as U+00A0), and percent-encoding fail-closed.
-	if rawOrigin == "" {
+	if rawOrigin == "" || strings.TrimSpace(rawOrigin) != rawOrigin || strings.ContainsAny(rawOrigin, " \t\r\n%?#\\") {
 		return "", "", false
-	}
-	for i := 0; i < len(rawOrigin); i++ {
-		c := rawOrigin[i]
-		if c <= 0x20 || c >= 0x7f || c == '%' || c == '?' || c == '#' || c == '\\' {
-			return "", "", false
-		}
 	}
 	u, err := url.Parse(rawOrigin)
 	if err != nil || u.User != nil || u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return "", "", false
 	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "https" && scheme != "http" {
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "https" && scheme != "http") || strings.HasSuffix(u.Host, ":") {
 		return "", "", false
 	}
-	if strings.HasSuffix(u.Host, ":") {
-		return "", "", false
-	}
-	bracketed := strings.HasPrefix(u.Host, "[")
 	host = strings.ToLower(u.Hostname())
 	if host == "" {
 		return "", "", false
 	}
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '[' || c == ']' {
+	formattedHost := host
+	if strings.HasPrefix(u.Host, "[") || strings.Contains(host, ":") {
+		addr, perr := netip.ParseAddr(host)
+		if perr != nil || !addr.Is6() || addr.Zone() != "" {
 			return "", "", false
 		}
+		host = addr.String()
+		formattedHost = "[" + host + "]"
 	}
 	port := u.Port()
 	if port != "" {
-		if port[0] == '0' {
-			return "", "", false
-		}
-		for i := 0; i < len(port); i++ {
-			if port[i] < '0' || port[i] > '9' {
-				return "", "", false
-			}
-		}
 		n, perr := strconv.Atoi(port)
-		if perr != nil || n <= 0 || n > 65535 {
+		if port[0] == '0' || perr != nil || n <= 0 || n > 65535 {
 			return "", "", false
 		}
 		if (scheme == "https" && n == 443) || (scheme == "http" && n == 80) {
@@ -439,15 +334,6 @@ func CanonicalizeWebAuthnOrigin(rawOrigin string) (canonical, host string, ok bo
 		} else {
 			port = strconv.Itoa(n)
 		}
-	}
-	formattedHost := host
-	if bracketed || strings.Contains(host, ":") {
-		addr, perr := netip.ParseAddr(host)
-		if perr != nil || !addr.Is6() || addr.Zone() != "" {
-			return "", "", false
-		}
-		host = addr.String()
-		formattedHost = "[" + host + "]"
 	}
 	if port == "" {
 		return scheme + "://" + formattedHost, host, true
@@ -493,23 +379,12 @@ func sanitizePasskeyTransports(raw []protocol.AuthenticatorTransport) []string {
 	return out
 }
 
-func hasDisallowedRPIDByte(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] <= 0x20 || s[i] >= 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
 // ValidateWebAuthnConfig validates optional explicit GOBY_WEBAUTHN_RP_ID and
-// GOBY_WEBAUTHN_RP_ORIGINS values at startup using the exact go-webauthn
-// validation rules enforced during ceremonies and verifying that configured
-// origins belong to the configured RP ID domain (or share a single hostname
-// when GOBY_WEBAUTHN_RP_ID is unset).
+// GOBY_WEBAUTHN_RP_ORIGINS values at startup via go-webauthn and verifies that
+// configured origins belong to the configured RP ID domain.
 func ValidateWebAuthnConfig(rpID string, rpOrigins []string) error {
-	if hasDisallowedRPIDByte(rpID) {
-		return fmt.Errorf("invalid RP ID %q: contains whitespace, control, or non-ASCII characters", rpID)
+	if strings.TrimSpace(rpID) != rpID {
+		return fmt.Errorf("invalid RP ID %q: contains surrounding whitespace", rpID)
 	}
 	rpID = strings.ToLower(rpID)
 	if rpID == "" && len(rpOrigins) == 0 {
@@ -532,12 +407,10 @@ func ValidateWebAuthnConfig(rpID string, rpOrigins []string) error {
 			if _, matched := originMatchesRPID(canonical, rpID); !matched {
 				return fmt.Errorf("origin %q does not match GOBY_WEBAUTHN_RP_ID %q", orig, rpID)
 			}
-		} else {
-			if firstOriginHost == "" {
-				firstOriginHost = host
-			} else if host != firstOriginHost {
-				return fmt.Errorf("GOBY_WEBAUTHN_RP_ID is required when GOBY_WEBAUTHN_RP_ORIGINS spans multiple hostnames (%q and %q)", firstOriginHost, host)
-			}
+		} else if firstOriginHost == "" {
+			firstOriginHost = host
+		} else if host != firstOriginHost {
+			return fmt.Errorf("GOBY_WEBAUTHN_RP_ID is required when GOBY_WEBAUTHN_RP_ORIGINS spans multiple hostnames (%q and %q)", firstOriginHost, host)
 		}
 		canonicalOrigins = append(canonicalOrigins, canonical)
 	}
@@ -615,9 +488,6 @@ type passkeyChallengePool struct {
 	ttl             time.Duration
 	now             func() time.Time
 	entries         map[string]passkeyChallengeEntry
-	order           []string
-	orderHead       int
-	byOwner         map[string][]string
 }
 
 func newPasskeyChallengePool(maxCap, maxPerOwner int, evictOnOwnerCap bool, ttl time.Duration, nowFn func() time.Time) *passkeyChallengePool {
@@ -634,109 +504,7 @@ func newPasskeyChallengePool(maxCap, maxPerOwner int, evictOnOwnerCap bool, ttl 
 		ttl:             ttl,
 		now:             nowFn,
 		entries:         make(map[string]passkeyChallengeEntry),
-		byOwner:         make(map[string][]string),
 	}
-}
-
-func (p *passkeyChallengePool) deleteEntryLocked(id, ownerKey string) {
-	delete(p.entries, id)
-	list := p.byOwner[ownerKey]
-	for i, existingID := range list {
-		if existingID == id {
-			copy(list[i:], list[i+1:])
-			list[len(list)-1] = ""
-			list = list[:len(list)-1]
-			break
-		}
-	}
-	if len(list) == 0 {
-		delete(p.byOwner, ownerKey)
-	} else {
-		p.byOwner[ownerKey] = list
-	}
-}
-
-func (p *passkeyChallengePool) pruneExpiredLocked(now time.Time) {
-	for p.orderHead < len(p.order) {
-		id := p.order[p.orderHead]
-		ent, exists := p.entries[id]
-		if !exists {
-			p.order[p.orderHead] = ""
-			p.orderHead++
-			continue
-		}
-		if !now.Before(ent.expiresAt) {
-			p.deleteEntryLocked(id, ent.ownerKey)
-			p.order[p.orderHead] = ""
-			p.orderHead++
-			continue
-		}
-		break
-	}
-	if p.orderHead >= len(p.order) {
-		p.order = p.order[:0]
-		p.orderHead = 0
-		return
-	}
-	if p.orderHead >= 64 && p.orderHead*2 >= len(p.order) {
-		n := copy(p.order, p.order[p.orderHead:])
-		clear(p.order[n:])
-		p.order = p.order[:n]
-		p.orderHead = 0
-	}
-	// Bound tombstone accumulation if one long-lived entry sits at orderHead while
-	// many newer challenges are created and immediately consumed.
-	if len(p.order)-p.orderHead > p.maxCap*2 {
-		live := p.order[:0]
-		for _, id := range p.order[p.orderHead:] {
-			if _, exists := p.entries[id]; exists {
-				live = append(live, id)
-			}
-		}
-		clear(p.order[len(live):])
-		p.order = live
-		p.orderHead = 0
-	}
-}
-
-func (p *passkeyChallengePool) retryAfterForGlobalLocked(now time.Time) time.Duration {
-	if p.orderHead < len(p.order) {
-		if ent, ok := p.entries[p.order[p.orderHead]]; ok {
-			if d := ent.expiresAt.Sub(now); d > time.Second {
-				return d
-			}
-			return time.Second
-		}
-	}
-	return time.Second
-}
-
-func (p *passkeyChallengePool) retryAfterForOwnerLocked(ownerKey string, now time.Time) time.Duration {
-	if list := p.byOwner[ownerKey]; len(list) > 0 {
-		if ent, ok := p.entries[list[0]]; ok {
-			if d := ent.expiresAt.Sub(now); d > time.Second {
-				return d
-			}
-			return time.Second
-		}
-	}
-	return p.retryAfterForGlobalLocked(now)
-}
-
-func (p *passkeyChallengePool) isFullForOwner(ownerKey string) (bool, time.Duration) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.now()
-	p.pruneExpiredLocked(now)
-	if !p.evictOnOwnerCap && len(p.byOwner[ownerKey]) >= p.maxPerOwner {
-		return true, p.retryAfterForOwnerLocked(ownerKey, now)
-	}
-	// When evictOnOwnerCap is true and the owner is already at cap, put() will
-	// replace one of the owner's own slots rather than increasing len(p.entries).
-	if len(p.entries) >= p.maxCap && (!p.evictOnOwnerCap || len(p.byOwner[ownerKey]) < p.maxPerOwner) {
-		return true, p.retryAfterForGlobalLocked(now)
-	}
-	return false, 0
 }
 
 func (p *passkeyChallengePool) put(id string, entry passkeyChallengeEntry) error {
@@ -744,25 +512,40 @@ func (p *passkeyChallengePool) put(id string, entry passkeyChallengeEntry) error
 	defer p.mu.Unlock()
 
 	now := p.now()
-	p.pruneExpiredLocked(now)
-	if len(p.byOwner[entry.ownerKey]) >= p.maxPerOwner {
-		if !p.evictOnOwnerCap {
-			return &PasskeyRateLimitError{RetryAfter: p.retryAfterForOwnerLocked(entry.ownerKey, now)}
+	var (
+		ownerCount   int
+		oldestOwner  string
+		oldestOwnerT time.Time
+		oldestAllT   time.Time
+	)
+	for existingID, ent := range p.entries {
+		if !now.Before(ent.expiresAt) {
+			delete(p.entries, existingID)
+			continue
 		}
-		for len(p.byOwner[entry.ownerKey]) >= p.maxPerOwner {
-			oldestID := p.byOwner[entry.ownerKey][0]
-			p.deleteEntryLocked(oldestID, entry.ownerKey)
+		if oldestAllT.IsZero() || ent.expiresAt.Before(oldestAllT) {
+			oldestAllT = ent.expiresAt
+		}
+		if ent.ownerKey == entry.ownerKey {
+			ownerCount++
+			if oldestOwner == "" || ent.expiresAt.Before(oldestOwnerT) {
+				oldestOwner = existingID
+				oldestOwnerT = ent.expiresAt
+			}
 		}
 	}
-	// Refuse new challenges when the pool is full of active unexpired ceremonies
-	// rather than evicting other users' legitimate in-flight challenges.
+
+	if ownerCount >= p.maxPerOwner {
+		if !p.evictOnOwnerCap {
+			return &PasskeyRateLimitError{RetryAfter: max(oldestOwnerT.Sub(now), time.Second)}
+		}
+		delete(p.entries, oldestOwner)
+	}
 	if len(p.entries) >= p.maxCap {
-		return &PasskeyRateLimitError{RetryAfter: p.retryAfterForGlobalLocked(now)}
+		return &PasskeyRateLimitError{RetryAfter: max(oldestAllT.Sub(now), time.Second)}
 	}
 	entry.expiresAt = now.Add(p.ttl)
 	p.entries[id] = entry
-	p.order = append(p.order, id)
-	p.byOwner[entry.ownerKey] = append(p.byOwner[entry.ownerKey], id)
 	return nil
 }
 
@@ -771,7 +554,7 @@ func (p *passkeyChallengePool) take(id string, expectedKind passkeyChallengeKind
 	now := p.now()
 	entry, ok := p.entries[id]
 	if ok {
-		p.deleteEntryLocked(id, entry.ownerKey)
+		delete(p.entries, id)
 	}
 	p.mu.Unlock()
 
@@ -793,8 +576,7 @@ type canonicalOrigin struct {
 }
 
 // WebAuthnManager orchestrates WebAuthn Passkey registration and discoverable
-// passwordless login ceremonies with isolated, lock-separated, O(1)-indexed
-// single-use in-memory challenge pools.
+// passwordless login ceremonies with single-use in-memory challenge pools.
 type WebAuthnManager struct {
 	identity             *Service
 	rpDisplayName        string
@@ -811,8 +593,7 @@ type WebAuthnManager struct {
 }
 
 // NewWebAuthnManager constructs a WebAuthnManager with safe defaults.
-// Any malformed explicit RPID or RPOrigins marks the manager fail-closed so
-// ceremonies never silently fall through to untrusted Host-derived origins.
+// Any malformed explicit RPID or RPOrigins marks the manager fail-closed.
 func NewWebAuthnManager(cfg WebAuthnConfig) *WebAuthnManager {
 	displayName := strings.TrimSpace(cfg.RPDisplayName)
 	if displayName == "" {
@@ -877,47 +658,35 @@ func (m *WebAuthnManager) effectiveRP(reqRPID, reqOrigin string) (string, []stri
 	}
 	rpID := m.rpID
 	if rpID == "" && m.configuredOrigins && len(m.rpOrigins) > 0 {
-		// ValidateWebAuthnConfig enforces that all explicit RPOrigins share a
-		// single hostname when RPID is unset; pin directly to it so proxies
-		// forwarding internal upstream Host headers work cleanly without widening.
 		rpID = m.rpOrigins[0].host
 	}
 	if rpID == "" {
-		if hasDisallowedRPIDByte(reqRPID) {
+		if strings.TrimSpace(reqRPID) != reqRPID {
 			return "", nil, ErrPasskeyOriginInvalid
 		}
 		rpID = strings.ToLower(reqRPID)
 	}
-	if rpID == "" || strings.ContainsAny(rpID, "/:@") || protocol.ValidateRPID(rpID) != nil {
+	if rpID == "" || protocol.ValidateRPID(rpID) != nil {
 		return "", nil, ErrPasskeyOriginInvalid
 	}
 
-	var origins []string
 	if m.configuredOrigins {
-		origins = make([]string, 0, len(m.rpOrigins))
+		origins := make([]string, 0, len(m.rpOrigins))
 		for _, o := range m.rpOrigins {
-			// When RPID was not explicitly configured, require an exact hostname
-			// match against configured origins so a request Host cannot widen
-			// the RP ID to a parent domain.
-			if m.rpID == "" {
-				if o.host == rpID {
-					origins = append(origins, o.origin)
-				}
-			} else if o.host == rpID || strings.HasSuffix(o.host, "."+rpID) {
+			if o.host == rpID || (m.rpID != "" && strings.HasSuffix(o.host, "."+rpID)) {
 				origins = append(origins, o.origin)
 			}
 		}
 		if len(origins) == 0 {
 			return "", nil, ErrPasskeyOriginInvalid
 		}
-	} else {
-		canonical, ok := originMatchesRPID(reqOrigin, rpID)
-		if !ok {
-			return "", nil, ErrPasskeyOriginInvalid
-		}
-		origins = []string{canonical}
+		return rpID, origins, nil
 	}
-	return rpID, origins, nil
+	canonical, ok := originMatchesRPID(reqOrigin, rpID)
+	if !ok {
+		return "", nil, ErrPasskeyOriginInvalid
+	}
+	return rpID, []string{canonical}, nil
 }
 
 func (m *WebAuthnManager) newWebAuthn(rpID string, origins []string) (*webauthn.WebAuthn, error) {
@@ -984,7 +753,6 @@ func (m *WebAuthnManager) takeChallenge(id string, expectedKind passkeyChallenge
 func (m *WebAuthnManager) BeginRegistration(
 	ctx context.Context,
 	user User,
-	callerSessionID int64,
 	reqRPID, reqOrigin string,
 ) (string, json.RawMessage, error) {
 	if m == nil || m.identity == nil {
@@ -993,7 +761,14 @@ func (m *WebAuthnManager) BeginRegistration(
 	if user.Disabled {
 		return "", nil, ErrDisabled
 	}
-	freshUser, existing, err := m.identity.listUserPasskeysWithUser(ctx, user.ID, true, callerSessionID)
+	freshUser, err := m.identity.GetUser(ctx, user.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	if freshUser.Disabled {
+		return "", nil, ErrDisabled
+	}
+	existing, err := m.identity.ListUserPasskeys(ctx, user.ID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1017,7 +792,7 @@ func (m *WebAuthnManager) BeginRegistration(
 		exclusions = append(exclusions, cred.Descriptor())
 	}
 
-	opts := []webauthn.RegistrationOption{}
+	var opts []webauthn.RegistrationOption
 	if len(exclusions) > 0 {
 		opts = append(opts, webauthn.WithExclusions(exclusions))
 	}
@@ -1044,11 +819,10 @@ func (m *WebAuthnManager) BeginRegistration(
 }
 
 // FinishRegistration verifies a client's attestation response and persists the
-// new Passkey for user after checking caller auth_gen / session liveness.
+// new Passkey for user.
 func (m *WebAuthnManager) FinishRegistration(
 	ctx context.Context,
 	user User,
-	caller PasskeyCallerAuth,
 	challengeID, name string,
 	rawCredential json.RawMessage,
 	reqRPID, reqOrigin string,
@@ -1059,40 +833,11 @@ func (m *WebAuthnManager) FinishRegistration(
 	if user.Disabled {
 		return Passkey{}, ErrDisabled
 	}
-	freshUser, err := m.identity.GetUser(ctx, user.ID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return Passkey{}, ErrSessionRevoked
-		}
-		return Passkey{}, err
-	}
-	if freshUser.Disabled {
-		return Passkey{}, ErrDisabled
-	}
-	if caller.SessionID > 0 {
-		livenessNow := m.now().UTC()
-		if m.identity.now != nil {
-			livenessNow = m.identity.now().UTC()
-		}
-		alive, lErr := m.identity.isSessionActive(ctx, user.ID, caller.SessionID, livenessNow)
-		if lErr != nil {
-			return Passkey{}, lErr
-		}
-		if !alive {
-			return Passkey{}, ErrSessionRevoked
-		}
-	} else if caller.ExpectedAuthGen > 0 && freshUser.AuthGen != caller.ExpectedAuthGen {
-		return Passkey{}, ErrSessionRevoked
-	}
 	rpID, origins, err := m.effectiveRP(reqRPID, reqOrigin)
 	if err != nil {
 		return Passkey{}, err
 	}
-	trimmedChallengeID := strings.TrimSpace(challengeID)
-	if trimmedChallengeID == "" {
-		return Passkey{}, ErrPasskeyChallengeInvalid
-	}
-	entry, err := m.takeChallenge(trimmedChallengeID, passkeyChallengeRegister)
+	entry, err := m.takeChallenge(challengeID, passkeyChallengeRegister)
 	if err != nil {
 		return Passkey{}, err
 	}
@@ -1108,15 +853,11 @@ func (m *WebAuthnManager) FinishRegistration(
 	if err != nil {
 		return Passkey{}, fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}
-	// CreateCredential verifies attestation cryptographically and does not need
-	// existing credentials; CreateUserPasskey enforces caller auth + cap atomically.
 	waUser := newWebAuthnUser(user, nil)
 	cred, err := wa.CreateCredential(waUser, entry.sessionData, parsed)
 	if err != nil {
 		return Passkey{}, fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}
-
-	transports := sanitizePasskeyTransports(cred.Transport)
 
 	return m.identity.CreateUserPasskey(ctx, Passkey{
 		UserID:            user.ID,
@@ -1132,29 +873,9 @@ func (m *WebAuthnManager) FinishRegistration(
 		UserVerified:      cred.Flags.UserVerified,
 		BackupEligible:    cred.Flags.BackupEligible,
 		BackupState:       cred.Flags.BackupState,
-		Transports:        transports,
+		Transports:        sanitizePasskeyTransports(cred.Transport),
 		CreatedAt:         m.now().UTC(),
-	}, caller)
-}
-
-// RegisterPoolFullForUser performs a read-only check of whether the global
-// Passkey registration challenge pool is currently full for userID and returns
-// the exact remaining TTL before the oldest active slot expires.
-func (m *WebAuthnManager) RegisterPoolFullForUser(userID int64) (bool, time.Duration) {
-	if m == nil || m.registerPool == nil {
-		return false, 0
-	}
-	return m.registerPool.isFullForOwner("u:" + strconv.FormatInt(userID, 10))
-}
-
-// LoginPoolFullForIP performs a read-only check of whether clientIP's login
-// challenge quota (or the global login challenge pool) is currently full and
-// returns the exact remaining TTL before the next slot frees up.
-func (m *WebAuthnManager) LoginPoolFullForIP(clientIP string) (bool, time.Duration) {
-	if m == nil || m.loginPool == nil {
-		return false, 0
-	}
-	return m.loginPool.isFullForOwner(PasskeyIPBucket(clientIP))
+	})
 }
 
 // BeginLogin starts a passwordless discoverable Passkey assertion ceremony,
@@ -1260,12 +981,7 @@ func (m *WebAuthnManager) FinishLoginWithOptions(
 		lookupInfraErr error
 	)
 	handler := func(rawID, userHandle []byte) (webauthn.User, error) {
-		// Decouple credential lookup from caller cancellation so dropping TCP
-		// mid-flight on a cloned assertion cannot abort clone detection/quarantine;
-		// CompletePasskeyLogin still honors ctx.Err() before committing legitimate logins.
-		lookupCtx, cancelLookup := context.WithTimeout(context.WithoutCancel(ctx), passkeyQuarantineTimeout)
-		defer cancelLookup()
-		pk, u, lookupErr := m.identity.GetPasskeyByCredentialID(lookupCtx, rawID)
+		pk, u, lookupErr := m.identity.GetPasskeyByCredentialID(ctx, rawID)
 		if lookupErr != nil {
 			if errors.Is(lookupErr, ErrNotFound) {
 				return nil, ErrUnauthorized
@@ -1295,7 +1011,7 @@ func (m *WebAuthnManager) FinishLoginWithOptions(
 		return "", Principal{}, ErrUnauthorized
 	}
 
-	rawToken, principal, authErr := m.identity.AuthenticatePasskeyWithOptions(
+	return m.identity.AuthenticatePasskeyWithOptions(
 		ctx,
 		matchedUser.ID,
 		matchedPasskey.ID,
@@ -1309,14 +1025,6 @@ func (m *WebAuthnManager) FinishLoginWithOptions(
 		ttl,
 		opts,
 	)
-	if authErr != nil {
-		var cloneErr *PasskeyClonedError
-		if errors.As(authErr, &cloneErr) {
-			cloneErr.RPID = entry.rpID
-		}
-		return "", Principal{}, authErr
-	}
-	return rawToken, principal, nil
 }
 
 func encodeWebAuthnUserID(userID int64) []byte {
@@ -1330,7 +1038,7 @@ func decodeWebAuthnUserID(raw []byte) (int64, bool) {
 		return 0, false
 	}
 	v := binary.BigEndian.Uint64(raw)
-	if v == 0 || v > uint64(1<<63-1) {
+	if v == 0 || v > (1<<63-1) {
 		return 0, false
 	}
 	return int64(v), true
