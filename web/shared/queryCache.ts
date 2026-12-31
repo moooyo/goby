@@ -70,6 +70,7 @@ interface InternalEntry<T = unknown> {
   hasData: boolean;
   error: Error | null;
   updatedAt: number;
+  stale: boolean;
   invalidationVersion: number;
   inFlight: Promise<T> | null;
   inFlightController: AbortController | null;
@@ -159,6 +160,7 @@ export class QueryCache {
         hasData: false,
         error: null,
         updatedAt: 0,
+        stale: false,
         invalidationVersion: 0,
         inFlight: null,
         inFlightController: null,
@@ -227,13 +229,14 @@ export class QueryCache {
     entry.hasData = true;
     entry.error = null;
     entry.updatedAt = this.now();
+    entry.stale = false;
     this.commitAndNotify(entry as InternalEntry);
     this.evictIfNeeded();
   }
 
   isFresh(key: QueryKey, staleTimeMs?: number): boolean {
     const entry = this.entries.get(serializeQueryKey(key));
-    if (!entry || !entry.hasData || entry.updatedAt <= 0) {
+    if (!entry || !entry.hasData || entry.stale || entry.updatedAt <= 0) {
       return false;
     }
     const ttl = staleTimeMs ?? this.defaultStaleTimeMs;
@@ -249,7 +252,7 @@ export class QueryCache {
     const entry = this.getOrCreateEntry<T>(serialized);
     const staleTimeMs = opts.staleTimeMs ?? this.defaultStaleTimeMs;
 
-    if (!opts.force && entry.hasData && entry.updatedAt > 0 && staleTimeMs > 0) {
+    if (!opts.force && entry.hasData && !entry.stale && entry.updatedAt > 0 && staleTimeMs > 0) {
       if (this.now() - entry.updatedAt < staleTimeMs) {
         return Promise.resolve(entry.data as T);
       }
@@ -286,6 +289,7 @@ export class QueryCache {
           entry.hasData = true;
           entry.error = null;
           entry.updatedAt = this.now();
+          entry.stale = false;
           entry.inFlight = null;
           entry.inFlightController = null;
           this.commitAndNotify(entry as InternalEntry);
@@ -330,7 +334,7 @@ export class QueryCache {
       entry.inFlight = null;
       entry.inFlightController = null;
     }
-    entry.updatedAt = 0;
+    entry.stale = true;
     entry.invalidationVersion += 1;
     this.commitAndNotify(entry);
   }
@@ -403,6 +407,7 @@ export class QueryCache {
       entry.hasData = false;
       entry.error = null;
       entry.updatedAt = 0;
+      entry.stale = false;
       if (entry.listeners.size > 0) {
         entry.invalidationVersion += 1;
         entriesToNotify.push(entry);
@@ -568,22 +573,25 @@ export interface PreviousQueryDataTracker<T> {
   cache: QueryCache;
   clearGeneration: number;
   data: T | undefined;
+  updatedAt: number;
 }
 
 export function syncPreviousQueryData<T>(
   tracker: PreviousQueryDataTracker<T>,
   cache: QueryCache,
   snapshot: QuerySnapshot<T>,
-): T | undefined {
+): { readonly data: T | undefined; readonly updatedAt: number } {
   if (tracker.cache !== cache || tracker.clearGeneration !== cache.clearGeneration) {
     tracker.cache = cache;
     tracker.clearGeneration = cache.clearGeneration;
     tracker.data = undefined;
+    tracker.updatedAt = 0;
   }
   if (snapshot.hasData) {
     tracker.data = snapshot.data;
+    tracker.updatedAt = snapshot.updatedAt;
   }
-  return tracker.data;
+  return { data: tracker.data, updatedAt: tracker.updatedAt };
 }
 
 export interface GuardedQueryFetchHooks<T> {
@@ -663,6 +671,7 @@ export function useQuery<T>(
     cache,
     clearGeneration: cache.clearGeneration,
     data: undefined,
+    updatedAt: 0,
   });
   const effectTrackerRef = useRef<QueryEffectTracker>({
     lastKey: serializedKey,
@@ -698,7 +707,7 @@ export function useQuery<T>(
     };
   }, []);
 
-  const previousData = syncPreviousQueryData(previousDataRef.current, cache, snapshot);
+  const previous = syncPreviousQueryData(previousDataRef.current, cache, snapshot);
 
   const runFetch = useCallback(
     async (fetchOpts: { force?: boolean; silent?: boolean } = {}): Promise<T | undefined> => {
@@ -753,7 +762,7 @@ export function useQuery<T>(
       invalidationVersion: snapshot.invalidationVersion,
     });
     if (action.kind === 'fetch') {
-      // invalidateEntry() already cleared updatedAt and aborted any pre-invalidation
+      // invalidateEntry() already marked the entry stale and aborted any pre-invalidation
       // in-flight request, so force:false starts exactly one fresh request and lets
       // sibling subscribers on the same key deduplicate onto it.
       void runFetch({ force: false, silent: action.silent });
@@ -791,10 +800,16 @@ export function useQuery<T>(
     snapshot.hasData
       ? snapshot.data
       : opts.keepPreviousData
-        ? previousData
+        ? previous.data
         : undefined;
+  const resolvedUpdatedAt =
+    snapshot.hasData
+      ? snapshot.updatedAt
+      : opts.keepPreviousData
+        ? previous.updatedAt
+        : 0;
   const hasVisibleData =
-    snapshot.hasData || (Boolean(opts.keepPreviousData) && previousData !== undefined);
+    snapshot.hasData || (Boolean(opts.keepPreviousData) && previous.data !== undefined);
 
   return {
     data: resolvedData,
@@ -802,7 +817,7 @@ export function useQuery<T>(
     isLoading: enabled && !hasVisibleData && (snapshot.isFetching || snapshot.error === null),
     isFetching: enabled && snapshot.isFetching,
     isRefreshing: enabled && manualRefreshing,
-    updatedAt: snapshot.updatedAt,
+    updatedAt: resolvedUpdatedAt,
     refetch,
   };
 }

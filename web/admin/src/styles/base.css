@@ -48,3 +48,19 @@ pre,
   color: var(--ink3);
   font-size: 12px;
 }
+
+@keyframes goby-icon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.icon-spin {
+  animation: goby-icon-spin 0.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .icon-spin {
+    animation: none;
+  }
+}

@@ -611,50 +611,114 @@ test('useQuery with staleTimeMs: 0 fetches once on mount and refetches only on i
   unsub();
 });
 
+test('QueryCache invalidation marks entries stale without clearing updatedAt so UI timestamps do not flicker', async () => {
+  let now = 10_000;
+  const cache = new QueryCache({ defaultStaleTimeMs: 60_000, now: () => now });
+
+  cache.setQueryData(['diagnostics', 'report'], { orphans: 4 });
+  assert.equal(cache.isFresh(['diagnostics', 'report']), true);
+  assert.equal(cache.getSnapshot(['diagnostics', 'report']).updatedAt, 10_000);
+
+  // Prefix invalidation marks the entry stale while keeping data and updatedAt intact.
+  now = 12_000;
+  cache.invalidate('diagnostics');
+  const invalidatedSnap = cache.getSnapshot<{ orphans: number }>(['diagnostics', 'report']);
+  assert.equal(cache.isFresh(['diagnostics', 'report']), false);
+  assert.equal(invalidatedSnap.hasData, true);
+  assert.deepEqual(invalidatedSnap.data, { orphans: 4 });
+  assert.equal(invalidatedSnap.updatedAt, 10_000);
+
+  // A non-forced fetch still runs despite staleTimeMs not elapsing, and updatedAt stays intact while in flight.
+  const pending = deferred<{ orphans: number }>();
+  let fetchCalls = 0;
+  const fetchPromise = cache.fetch(
+    ['diagnostics', 'report'],
+    () => {
+      fetchCalls += 1;
+      return pending.promise;
+    },
+    { staleTimeMs: 60_000, force: false },
+  );
+  assert.equal(fetchCalls, 1);
+  assert.equal(cache.getSnapshot(['diagnostics', 'report']).isFetching, true);
+  assert.equal(cache.getSnapshot(['diagnostics', 'report']).updatedAt, 10_000);
+
+  // Failed refetch keeps both stale status and last known updatedAt.
+  pending.reject(new Error('temporary error'));
+  await assert.rejects(fetchPromise, /temporary error/);
+  assert.equal(cache.isFresh(['diagnostics', 'report']), false);
+  assert.equal(cache.getSnapshot(['diagnostics', 'report']).updatedAt, 10_000);
+
+  // Successful refetch clears stale flag and advances updatedAt.
+  now = 15_000;
+  const fresh = await cache.fetch(
+    ['diagnostics', 'report'],
+    () => {
+      fetchCalls += 1;
+      return Promise.resolve({ orphans: 2 });
+    },
+    { staleTimeMs: 60_000, force: false },
+  );
+  assert.equal(fetchCalls, 2);
+  assert.deepEqual(fresh, { orphans: 2 });
+  assert.equal(cache.isFresh(['diagnostics', 'report']), true);
+  assert.equal(cache.getSnapshot(['diagnostics', 'report']).updatedAt, 15_000);
+});
+
 test('QueryCache.clearGeneration wipes keepPreviousData tracker on clear() so logout never leaks User A data to User B', () => {
-  const cache = new QueryCache({ defaultStaleTimeMs: 30_000 });
+  let now = 5_000;
+  const cache = new QueryCache({ defaultStaleTimeMs: 30_000, now: () => now });
   assert.equal(cache.clearGeneration, 0);
 
   const tracker: PreviousQueryDataTracker<{ owner: string; items: string[] }> = {
     cache,
     clearGeneration: cache.clearGeneration,
     data: undefined,
+    updatedAt: 0,
   };
 
   // User A loads home data.
   cache.setQueryData('home', { owner: 'userA', items: ['Private A'] });
   const snapA = cache.getSnapshot<{ owner: string; items: string[] }>('home');
   assert.deepEqual(syncPreviousQueryData(tracker, cache, snapA), {
-    owner: 'userA',
-    items: ['Private A'],
+    data: { owner: 'userA', items: ['Private A'] },
+    updatedAt: 5_000,
   });
 
-  // Normal key change (e.g. page 2 before data arrives) without clear() keeps previous data.
+  // Normal key change (e.g. page 2 before data arrives) without clear() keeps previous data and updatedAt.
   const emptyPage2Snap = cache.getSnapshot<{ owner: string; items: string[] }>('home:page2');
   assert.equal(emptyPage2Snap.hasData, false);
+  assert.equal(emptyPage2Snap.updatedAt, 0);
   assert.deepEqual(syncPreviousQueryData(tracker, cache, emptyPage2Snap), {
-    owner: 'userA',
-    items: ['Private A'],
+    data: { owner: 'userA', items: ['Private A'] },
+    updatedAt: 5_000,
   });
 
-  // Logout calls cache.clear() -> clearGeneration advances and wipes previousData immediately.
+  // Logout calls cache.clear() -> clearGeneration advances and wipes previousData and updatedAt immediately.
   cache.clear();
   assert.equal(cache.clearGeneration, 1);
 
   const clearedSnap = cache.getSnapshot<{ owner: string; items: string[] }>('home');
   assert.equal(clearedSnap.hasData, false);
-  assert.equal(syncPreviousQueryData(tracker, cache, clearedSnap), undefined);
+  assert.deepEqual(syncPreviousQueryData(tracker, cache, clearedSnap), {
+    data: undefined,
+    updatedAt: 0,
+  });
 
   // User B logs in: before User B's fetch completes, previousData stays undefined (no User A leak).
   cache.clear();
   assert.equal(cache.clearGeneration, 2);
-  assert.equal(syncPreviousQueryData(tracker, cache, cache.getSnapshot('home')), undefined);
+  assert.deepEqual(syncPreviousQueryData(tracker, cache, cache.getSnapshot('home')), {
+    data: undefined,
+    updatedAt: 0,
+  });
 
-  // Once User B's data arrives, tracker stores User B's data under the new clearGeneration.
+  // Once User B's data arrives, tracker stores User B's data and updatedAt under the new clearGeneration.
+  now = 9_000;
   cache.setQueryData('home', { owner: 'userB', items: ['Public B'] });
   assert.deepEqual(syncPreviousQueryData(tracker, cache, cache.getSnapshot('home')), {
-    owner: 'userB',
-    items: ['Public B'],
+    data: { owner: 'userB', items: ['Public B'] },
+    updatedAt: 9_000,
   });
 });
 
