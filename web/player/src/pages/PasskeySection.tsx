@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import {
   isPasskeyAlreadyRegisteredError,
   isPasskeyCancelledError,
@@ -65,9 +66,17 @@ function formatPasskeyError(err: unknown, mode: 'load' | 'register' | 'delete'):
 }
 
 export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: PasskeySectionProps) {
-  const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadFailed, setLoadFailed] = useState(false);
+  const queryCache = useQueryCache();
+  const passkeysQueryKey = ['own-passkeys', userId] as const;
+  const passkeysQuery = useQuery(
+    passkeysQueryKey,
+    (signal) => api.listOwnPasskeys(signal),
+    { staleTimeMs: 15_000 },
+  );
+  const passkeys = passkeysQuery.data?.passkeys ?? [];
+  const loading = passkeysQuery.isLoading;
+  const loadFailed = Boolean(!passkeysQuery.data && passkeysQuery.error);
+
   const [nameInput, setNameInput] = useState('');
   const [registering, setRegistering] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -75,7 +84,6 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
   const [error, setError] = useState('');
   const mountedRef = useRef(true);
   const activeUserIdRef = useRef(userId);
-  const loadAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
   const supported = isPasskeySupported();
   const actionBusy = registering || deletingId !== null;
@@ -85,59 +93,20 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      loadAbortRef.current?.abort();
       actionAbortRef.current?.abort();
     };
-  }, []);
-
-  const loadPasskeys = useCallback(async () => {
-    loadAbortRef.current?.abort();
-    const controller = new AbortController();
-    loadAbortRef.current = controller;
-    const reqUserId = activeUserIdRef.current;
-    setLoading(true);
-    setLoadFailed(false);
-    setError('');
-    try {
-      const res = await api.listOwnPasskeys(controller.signal);
-      if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
-        return;
-      }
-      setPasskeys(res.passkeys ?? []);
-      setLoadFailed(false);
-      setError('');
-    } catch (err) {
-      if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
-        return;
-      }
-      setLoadFailed(true);
-      setError(formatPasskeyError(err, 'load'));
-    } finally {
-      if (loadAbortRef.current === controller) {
-        loadAbortRef.current = null;
-      }
-      if (!controller.signal.aborted && mountedRef.current && activeUserIdRef.current === reqUserId) {
-        setLoading(false);
-      }
-    }
   }, []);
 
   useEffect(() => {
     activeUserIdRef.current = userId;
     actionAbortRef.current?.abort();
     actionAbortRef.current = null;
-    setPasskeys([]);
-    setLoadFailed(false);
     setNameInput('');
     setRegistering(false);
     setDeletingId(null);
     setConfirmDeleteId(null);
     setError('');
-    void loadPasskeys();
-    return () => {
-      loadAbortRef.current?.abort();
-    };
-  }, [userId, loadPasskeys]);
+  }, [userId]);
 
   async function handleRegister(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -158,9 +127,11 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
       setNameInput('');
       onNotify(`已绑定 Passkey「${created.name}」，网页端现已启用无密码登录。`);
       if (wasLoadFailed) {
-        void loadPasskeys();
+        void passkeysQuery.refetch();
       } else {
-        setPasskeys((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+        queryCache.setQueryData(passkeysQueryKey, (prev: typeof passkeysQuery.data) => ({
+          passkeys: [created, ...(prev?.passkeys ?? []).filter((item) => item.id !== created.id)],
+        }));
       }
     } catch (err) {
       if (controller.signal.aborted || !mountedRef.current || activeUserIdRef.current !== reqUserId) {
@@ -203,8 +174,7 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
         return;
       }
       const next = refreshed.passkeys ?? [];
-      setPasskeys(next);
-      setLoadFailed(false);
+      queryCache.setQueryData(passkeysQueryKey, { passkeys: next });
       if (next.length === 0) {
         onNotify(`已删除「${pk.name}」，网页端已恢复密码登录。`);
       } else {
@@ -216,7 +186,7 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
       }
       if (err instanceof NativeApiError && err.status === 404) {
         setConfirmDeleteId(null);
-        void loadPasskeys();
+        void passkeysQuery.refetch();
         return;
       }
       setError(formatPasskeyError(err, 'delete'));
@@ -231,6 +201,7 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
   }
 
   const passwordlessActive = !loadFailed && passkeys.length > 0;
+  const displayError = error || (loadFailed ? formatPasskeyError(passkeysQuery.error, 'load') : '');
 
   return (
     <section className="settings-section" aria-labelledby="settings-passkeys-title">
@@ -266,7 +237,10 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
               type="button"
               className="settings-pill-btn"
               disabled={actionBusy}
-              onClick={() => void loadPasskeys()}
+              onClick={() => {
+                setError('');
+                void passkeysQuery.refetch();
+              }}
             >
               重新加载
             </button>
@@ -344,9 +318,9 @@ export function PasskeySection({ userId, defaultDeviceLabel, onNotify }: Passkey
           </ul>
         )}
 
-        {error && (
+        {displayError && (
           <p className="alert alert--error settings-password-error" role="alert">
-            {error}
+            {displayError}
           </p>
         )}
 

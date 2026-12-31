@@ -29,11 +29,11 @@ export function ViewingStatistics({ userId }: { userId: number }) {
   }, { staleTimeMs: 0 });
 
   if (!stats && !error) return null;
-  if (!error && stats && !stats.watched_movies && !stats.watched_episodes && !stats.estimated_content_ms) {
+  if (stats && !stats.watched_movies && !stats.watched_episodes && !stats.estimated_content_ms) {
     return null;
   }
 
-  if (error || !stats) {
+  if (!stats) {
     return (
       <div
         className="settings-statistics settings-statistics--error"

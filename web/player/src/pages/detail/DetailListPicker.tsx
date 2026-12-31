@@ -34,9 +34,32 @@ export function DetailListPicker({
 }: DetailListPickerProps) {
   const queryCache = useQueryCache();
   const panelRef = useRef<HTMLDivElement>(null);
-  const [editableLists, setEditableLists] = useState<Collection[]>([]);
-  const [memberIds, setMemberIds] = useState<Set<number>>(() => new Set());
-  const [listsLoading, setListsLoading] = useState(true);
+  const [editableLists, setEditableLists] = useState<Collection[]>(() => {
+    const cached = queryCache.getQueryData<{ collections?: Collection[] }>([
+      'collections',
+      'list',
+      'all',
+    ] as const);
+    return (cached?.collections ?? []).filter((c) => c.can_edit);
+  });
+  const [memberIds, setMemberIds] = useState<Set<number>>(() => {
+    const cached = queryCache.getQueryData<{ collections?: Collection[] }>([
+      'collections',
+      'list',
+      'all',
+    ] as const);
+    const hits = new Set<number>();
+    for (const col of (cached?.collections ?? []).filter((c) => c.can_edit && c.item_count > 0)) {
+      const detail = queryCache.getQueryData<CollectionDetail>(['collections', 'detail', col.id]);
+      if (detailContainsItem(detail, itemId)) {
+        hits.add(col.id);
+      }
+    }
+    return hits;
+  });
+  const [listsLoading, setListsLoading] = useState(
+    () => !queryCache.getSnapshot(['collections', 'list', 'all'] as const).hasData,
+  );
   const [quickListTitle, setQuickListTitle] = useState('');
 
   useModalFocusTrap({
@@ -61,8 +84,9 @@ export function DetailListPicker({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    setListsLoading(true);
-    setMemberIds(new Set());
+    if (!queryCache.getSnapshot(['collections', 'list', 'all'] as const).hasData) {
+      setListsLoading(true);
+    }
 
     queryCache
       .fetch(
@@ -77,7 +101,10 @@ export function DetailListPicker({
         setListsLoading(false);
 
         const nonEmpty = lists.filter((col) => col.item_count > 0);
-        if (nonEmpty.length === 0) return;
+        if (nonEmpty.length === 0) {
+          setMemberIds(new Set());
+          return;
+        }
 
         // Seed from already-cached details synchronously so checkmarks don't flash.
         const initialHits = new Set<number>();
@@ -87,9 +114,7 @@ export function DetailListPicker({
             initialHits.add(col.id);
           }
         }
-        if (initialHits.size > 0) {
-          setMemberIds(initialHits);
-        }
+        setMemberIds(initialHits);
 
         // Probe membership lazily via QueryCache with bounded concurrency (max 4 in-flight).
         void runWithConcurrency(nonEmpty, MEMBERSHIP_CONCURRENCY, signal, async (col, sig) => {

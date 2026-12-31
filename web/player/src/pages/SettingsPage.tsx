@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import { api, type ItemSummary, type PlayerAuthSession, type UserSessionItem } from '../lib/api.ts';
 import {
   DEFAULT_LOCAL_PLAYBACK_PREFS,
@@ -628,13 +629,33 @@ export function SettingsPage({
   );
   const [defaultPlayer, setDefaultPlayer] = useState<ExternalPlayerId>(() => readExternalPlayer(platform));
 
+  const queryCache = useQueryCache();
   const [resetting, setResetting] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
-  const [parallelLimit, setParallelLimit] = useState<number | null>(null);
-
-  const [sessions, setSessions] = useState<UserSessionItem[]>([]);
-  const [sessionsLoading, setSessionsLoading] = useState(true);
   const [revokingId, setRevokingId] = useState<number | null>(null);
+
+  const capabilitiesQuery = useQuery(
+    'playback-capabilities',
+    (signal) => api.getPlaybackCapabilities(signal),
+    { staleTimeMs: 60_000 },
+  );
+  const parallelLimit = capabilitiesQuery.data
+    ? effectiveDownloads(4, capabilitiesQuery.data.parallel_limit)
+    : capabilitiesQuery.error
+      ? 1
+      : null;
+
+  const sessionsQueryKey = ['own-sessions', session.sessionId] as const;
+  const sessionsQuery = useQuery(
+    sessionsQueryKey,
+    (signal) => api.listOwnSessions(signal),
+    {
+      staleTimeMs: 15_000,
+      onError: () => onNotifyRef.current('无法载入已登录设备。'),
+    },
+  );
+  const sessions = sessionsQuery.data?.sessions ?? [];
+  const sessionsLoading = sessionsQuery.isLoading;
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -707,42 +728,6 @@ export function SettingsPage({
       flushPrefsPatch();
     };
   }, [flushPrefsPatch]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void api
-      .getPlaybackCapabilities(controller.signal)
-      .then((caps) => {
-        if (!controller.signal.aborted) setParallelLimit(effectiveDownloads(4, caps.parallel_limit));
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setParallelLimit(1);
-      });
-    return () => controller.abort();
-  }, [session.sessionId]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setSessionsLoading(true);
-    api
-      .listOwnSessions(controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted && mountedRef.current) {
-          setSessions(res.sessions ?? []);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted && mountedRef.current) {
-          onNotifyRef.current('无法载入已登录设备。');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted && mountedRef.current) {
-          setSessionsLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [session.sessionId]);
 
   function updatePrefs(patch: Partial<UserPlaybackPrefs>, debounceMs = 0) {
     const next = { ...prefsRef.current, ...patch };
@@ -821,9 +806,9 @@ export function SettingsPage({
     setRevokingId(target.id);
     try {
       await api.revokeOwnSession(target.id);
-      if (mountedRef.current) {
-        setSessions((prev) => prev.filter((s) => s.id !== target.id));
-      }
+      queryCache.setQueryData(sessionsQueryKey, (prev: typeof sessionsQuery.data) =>
+        prev ? { ...prev, sessions: prev.sessions.filter((s) => s.id !== target.id) } : prev,
+      );
       onNotifyRef.current('已让该设备退出登录。');
     } catch (err) {
       onNotifyRef.current(err instanceof Error ? err.message : '无法让该设备退出登录。');
@@ -859,6 +844,7 @@ export function SettingsPage({
         setNewPassword('');
         setConfirmPassword('');
       }
+      queryCache.invalidate(sessionsQueryKey);
       onNotifyRef.current('密码已更新，其他设备已退出登录。');
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {

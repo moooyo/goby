@@ -477,8 +477,14 @@ function DetailDesktopStage({
   const episodeMediaQuery = useQuery(
     episodeMediaId ? (['item', episodeMediaId] as const) : null,
     (signal) => api.getItem(episodeMediaId!, signal),
-    { staleTimeMs: 30_000 },
+    { staleTimeMs: 30_000, keepPreviousData: true },
   );
+  const resolvedMediaItemId = episodeMediaId
+    ? (episodeMediaQuery.data?.id ?? episodeMediaId)
+    : detail.id;
+  const resolvedMediaEpisode = episodeMediaId
+    ? (episodes.find((ep) => ep.id === resolvedMediaItemId) ?? focusedEpisode)
+    : undefined;
 
   const showAdmin = Boolean(isAdmin && isPlayable && adminAsset);
   const panels: Panel[] = ['overview'];
@@ -794,15 +800,15 @@ function DetailDesktopStage({
         )}
         {panel === 'media' && (
           <DetailMediaSection
-            key={`${episodeMediaId ?? detail.id}:${selectedVersionId ?? ''}`}
-            itemId={episodeMediaId ?? detail.id}
+            key={`${resolvedMediaItemId}:${selectedVersionId ?? ''}`}
+            itemId={resolvedMediaItemId}
             title={detail.title}
             version={
               episodeMediaId
                 ? (episodeMediaQuery.data ? timelineVersion(episodeMediaQuery.data) : undefined)
                 : explicitVersion ?? timelineVersion(detail)
             }
-            episode={episodeMediaId ? focusedEpisode : undefined}
+            episode={resolvedMediaEpisode}
             artworkUrl={mediaFallbackArtwork}
             loading={episodeMediaQuery.isLoading}
             error={Boolean(episodeMediaQuery.error && !episodeMediaQuery.data)}
