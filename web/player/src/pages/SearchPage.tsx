@@ -113,7 +113,9 @@ function hasAnyFilter(filters: SearchFilters): boolean {
   );
 }
 
-type SearchResult = { key: string; items: ItemSummary[] } | { key: string; error: true };
+type SearchResult =
+  | { key: string; term: string; items: ItemSummary[] }
+  | { key: string; term: string; error: true };
 
 export function SearchPage(props: SearchPageProps) {
   return (
@@ -139,6 +141,10 @@ function CatalogSearch({
   const [yearInput, setYearInput] = useState(initial.filters.year?.toString() ?? '');
   const [searchLimit, setSearchLimit] = useState(SEARCH_PAGE_STEP);
   const [result, setResult] = useState<SearchResult>();
+  const [lastKeywordItems, setLastKeywordItems] = useState<{
+    term: string;
+    items: ItemSummary[];
+  } | null>(null);
   const [suggestions, setSuggestions] = useState<{ key: string; entries: CatalogSuggestion[] }>();
   const [retryNonce, setRetryNonce] = useState(0);
   const [recent, setRecent] = useState(() => loadRecentSearches(userId));
@@ -154,6 +160,7 @@ function CatalogSearch({
   const yearButtonRef = useRef<HTMLButtonElement>(null);
   const qualityButtonRef = useRef<HTMLButtonElement>(null);
   const prevRouteQueryRef = useRef(routeQuery);
+  const prevSearchTermRef = useRef('');
 
   // Sync external route query changes (e.g. browser back/forward).
   useEffect(() => {
@@ -253,45 +260,77 @@ function CatalogSearch({
     inputRef.current?.focus();
   }
 
-  // Keyword search effect (/api/v1/search + /api/v1/search/suggestions).
+  // Entity suggestions effect (/api/v1/search/suggestions), decoupled from searchLimit
+  // so clicking "加载更多" never re-fetches or flashes the suggestions strip.
+  const suggestionKey = JSON.stringify([trimmed, retryNonce]);
+  useEffect(() => {
+    if (!hasLibrary || !trimmed || isFilterMode) {
+      setSuggestions(undefined);
+      return;
+    }
+    if (trimmed.length < 2 || trimmed.length > 80) {
+      setSuggestions({ key: suggestionKey, entries: [] });
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api
+        .v1('searchCatalogSuggestions', {
+          query: { q: trimmed },
+          options: { signal: controller.signal },
+        })
+        .then(({ suggestions: entries }) => {
+          if (!controller.signal.aborted) {
+            const valid = Array.isArray(entries)
+              ? entries.filter(
+                  (entry) =>
+                    entry &&
+                    typeof entry.name === 'string' &&
+                    entry.name.trim().length > 0 &&
+                    (entry.kind === 'person' || entry.kind === 'genre'),
+                )
+              : [];
+            setSuggestions({ key: suggestionKey, entries: valid });
+          }
+        })
+        .catch(() => {
+          // Optional entity suggestions must not block search results.
+        });
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [hasLibrary, trimmed, isFilterMode, suggestionKey]);
+
+  // Keyword search effect (/api/v1/search); skip typing debounce when paginating or retrying the same term.
   const requestKey = JSON.stringify([trimmed, searchLimit, retryNonce]);
   useEffect(() => {
-    if (!hasLibrary || !trimmed || isFilterMode) return;
+    if (!hasLibrary || !trimmed || isFilterMode) {
+      prevSearchTermRef.current = '';
+      setLastKeywordItems(null);
+      return;
+    }
+    const isSameTerm = prevSearchTermRef.current === trimmed;
+    prevSearchTermRef.current = trimmed;
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      if (trimmed.length >= 2 && trimmed.length <= 80) {
-        void api
-          .v1('searchCatalogSuggestions', {
-            query: { q: trimmed },
-            options: { signal: controller.signal },
-          })
-          .then(({ suggestions: entries }) => {
-            if (!controller.signal.aborted) {
-              const valid = Array.isArray(entries)
-                ? entries.filter(
-                    (entry) =>
-                      entry &&
-                      typeof entry.name === 'string' &&
-                      entry.name.trim().length > 0 &&
-                      (entry.kind === 'person' || entry.kind === 'genre'),
-                  )
-                : [];
-              setSuggestions({ key: requestKey, entries: valid });
-            }
-          })
-          .catch(() => {
-            // Optional entity suggestions must not block search results.
-          });
-      }
+    const runSearch = async () => {
       try {
         const response = await api.search(trimmed, { limit: searchLimit }, controller.signal);
         if (!controller.signal.aborted) {
-          setResult({ key: requestKey, items: response.items ?? [] });
+          const nextItems = response.items ?? [];
+          setResult({ key: requestKey, term: trimmed, items: nextItems });
+          setLastKeywordItems(nextItems.length > 0 ? { term: trimmed, items: nextItems } : null);
         }
       } catch {
-        if (!controller.signal.aborted) setResult({ key: requestKey, error: true });
+        if (!controller.signal.aborted) {
+          setResult({ key: requestKey, term: trimmed, error: true });
+        }
       }
-    }, 180);
+    };
+    const timer = window.setTimeout(() => {
+      void runSearch();
+    }, isSameTerm ? 0 : 180);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
@@ -325,7 +364,7 @@ function CatalogSearch({
         },
         options: { signal },
       }),
-    { staleTimeMs: 30_000 },
+    { staleTimeMs: 30_000, keepPreviousData: true },
   );
 
   const extraItems = extraBrowse.key === browseKey ? extraBrowse.items : [];
@@ -345,6 +384,7 @@ function CatalogSearch({
   const browseTotal = browseQuery.data?.total ?? 0;
   const browseHasMore = Boolean(
     browseQuery.data &&
+      !browseQuery.isPreviousData &&
       browseItems.length < browseTotal &&
       browseItems.length < GENRE_OFFSET_LIMIT,
   );
@@ -384,9 +424,23 @@ function CatalogSearch({
   }
 
   const currentSearch = result?.key === requestKey ? result : undefined;
-  const keywordItems = currentSearch && 'items' in currentSearch ? currentSearch.items : undefined;
-  const keywordError = Boolean(currentSearch && 'error' in currentSearch);
-  const entitySuggestions = suggestions?.key === requestKey ? suggestions.entries : [];
+  const hasExactItems = Boolean(currentSearch && 'items' in currentSearch);
+  const hasExactError = Boolean(currentSearch && 'error' in currentSearch);
+  const sameTermFallbackItems =
+    !hasExactItems && lastKeywordItems && lastKeywordItems.term === trimmed
+      ? lastKeywordItems.items
+      : undefined;
+  const previousTermFallbackItems =
+    !hasExactItems && !hasExactError && lastKeywordItems && lastKeywordItems.term !== trimmed
+      ? lastKeywordItems.items
+      : undefined;
+  const keywordItems = hasExactItems
+    ? (currentSearch as { items: ItemSummary[] }).items
+    : (sameTermFallbackItems ?? previousTermFallbackItems);
+  const loadingMoreKeyword = Boolean(sameTermFallbackItems && !hasExactError);
+  const loadMoreKeywordError = Boolean(sameTermFallbackItems && hasExactError);
+  const keywordError = Boolean(hasExactError && !sameTermFallbackItems);
+  const entitySuggestions = trimmed && !isFilterMode ? (suggestions?.entries ?? []) : [];
 
   const recentSuggestions = recent.filter((term) => term.toLowerCase() !== trimmed.toLowerCase());
   const validYearInput = parseBrowseYear(yearInput);
@@ -636,7 +690,7 @@ function CatalogSearch({
                 重新加载
               </button>
             </div>
-          ) : browseQuery.isLoading ? (
+          ) : browseQuery.isLoading || (browseQuery.isPreviousData && browseItems.length === 0) ? (
             <div className="catalog-skeleton-grid" aria-busy="true" aria-label="正在筛选影片">
               {Array.from({ length: 12 }, (_, index) => (
                 <div className="catalog-skeleton" key={index}>
@@ -789,19 +843,31 @@ function CatalogSearch({
                   />
                 ))}
               </div>
-              {keywordItems.length >= searchLimit && searchLimit < SEARCH_MAX_LIMIT && (
-                <div className="catalog-more">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSearchLimit((prev) => Math.min(SEARCH_MAX_LIMIT, prev + SEARCH_PAGE_STEP))
-                    }
-                  >
-                    加载更多
+              {loadMoreKeywordError && (
+                <div className="catalog-error" role="alert">
+                  <p>加载更多影片失败。</p>
+                  <button type="button" onClick={() => setRetryNonce((n) => n + 1)}>
+                    重新加载
                   </button>
-                  <span>已显示 {keywordItems.length.toLocaleString('zh-CN')}</span>
                 </div>
               )}
+              {(hasExactItems || Boolean(sameTermFallbackItems)) &&
+                !loadMoreKeywordError &&
+                (loadingMoreKeyword ||
+                  (keywordItems.length >= searchLimit && searchLimit < SEARCH_MAX_LIMIT)) && (
+                  <div className="catalog-more">
+                    <button
+                      type="button"
+                      disabled={loadingMoreKeyword}
+                      onClick={() =>
+                        setSearchLimit((prev) => Math.min(SEARCH_MAX_LIMIT, prev + SEARCH_PAGE_STEP))
+                      }
+                    >
+                      {loadingMoreKeyword ? '正在加载…' : '加载更多'}
+                    </button>
+                    <span>已显示 {keywordItems.length.toLocaleString('zh-CN')}</span>
+                  </div>
+                )}
             </>
           ) : (
             <>

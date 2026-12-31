@@ -79,7 +79,7 @@ export function CollectionsPage({
         { kind: kindFilter === 'all' ? undefined : kindFilter, limit: 100 },
         signal,
       ),
-    { staleTimeMs: 30_000 },
+    { staleTimeMs: 30_000, keepPreviousData: true },
   );
 
   const detailKey = collectionId ? (['collections', 'detail', collectionId] as const) : null;
@@ -570,7 +570,7 @@ export function CollectionsPage({
         ))}
       </div>
 
-      {loading && collections.length === 0 ? (
+      {(loading || listQuery.isPreviousData) && collections.length === 0 ? (
         <div className="collections-grid" aria-busy="true" aria-label="正在加载片单与合集">
           {Array.from({ length: 6 }, (_, i) => (
             <div key={i} className="collection-card">

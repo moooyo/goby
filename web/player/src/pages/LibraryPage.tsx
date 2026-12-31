@@ -30,6 +30,7 @@ import './library-pinyin.css';
 
 const PAGE_SIZE = 48;
 const QUERY_OPTIONS = { staleTimeMs: 30_000 };
+const KEEP_PREVIOUS_QUERY_OPTIONS = { staleTimeMs: 30_000, keepPreviousData: true };
 const HOVER_BACKDROP_DELAY_MS = 320;
 const INITIAL_SKELETON_COUNT = 12;
 const MORE_SKELETON_COUNT = 6;
@@ -692,7 +693,7 @@ function LibraryCatalog({
         letters: undefined as string[] | undefined,
       };
     },
-    QUERY_OPTIONS,
+    KEEP_PREVIOUS_QUERY_OPTIONS,
   );
 
   // Fetch per-library filtered counts only when multi-library tabs are active with filters enabled.
@@ -735,23 +736,30 @@ function LibraryCatalog({
       );
       return Object.fromEntries(entries) as Record<number, number>;
     },
-    QUERY_OPTIONS,
+    KEEP_PREVIOUS_QUERY_OPTIONS,
   );
 
   const result = libraryQuery.data;
+  const isStaleRouteData = libraryQuery.isPreviousData;
   const items = result?.items ?? [];
   const total = result?.total;
 
+  const activeRouteKey = `${scopeToken}:${encodedRoute}`;
+  const settledRouteKeyRef = useRef(activeRouteKey);
+  if (!isStaleRouteData) {
+    settledRouteKeyRef.current = activeRouteKey;
+  }
+
   // Seed random backdrop from loaded items whenever current tab has no backdrop yet.
   useEffect(() => {
-    if (libraryQuery.isLoading || items.length === 0 || bgPickRef.current) return;
+    if (libraryQuery.isLoading || isStaleRouteData || items.length === 0 || bgPickRef.current) return;
     const withArt = items
       .map((item) => itemArtworkUrl(item))
       .filter((url): url is string => Boolean(url));
     if (withArt.length === 0) return;
     const pick = withArt[Math.floor(heroSeedRef.current * withArt.length)]!;
     pushBackdrop(pick);
-  }, [items, libraryQuery.isLoading, pushBackdrop]);
+  }, [items, libraryQuery.isLoading, isStaleRouteData, pushBackdrop]);
 
   const handleHoverItem = useCallback(
     (item: ItemSummary) => {
@@ -791,10 +799,10 @@ function LibraryCatalog({
     derivedLetters ?? (lastLetters?.scope === letterScope ? lastLetters.letters : undefined);
 
   useEffect(() => {
-    if (derivedLetters) {
+    if (derivedLetters && !isStaleRouteData) {
       setLastLetters({ scope: letterScope, letters: derivedLetters });
     }
-  }, [letterScope, derivedLetters]);
+  }, [letterScope, derivedLetters, isStaleRouteData]);
 
   const [visibleLetter, setVisibleLetter] = useState<{ route: string; letter: string }>();
   const activeLetter =
@@ -807,7 +815,7 @@ function LibraryCatalog({
   // Pulse first matching poster after an async jump finishes loading.
   useEffect(() => {
     const target = pendingPulseLetterRef.current;
-    if (!target || libraryQuery.isLoading || items.length === 0) return;
+    if (!target || libraryQuery.isLoading || isStaleRouteData || items.length === 0) return;
     const grid = resultsGrid.current;
     if (!grid) return;
     const card =
@@ -816,7 +824,7 @@ function LibraryCatalog({
     if (!card) return;
     pendingPulseLetterRef.current = null;
     pulseCardArtwork(card);
-  }, [items, libraryQuery.isLoading, encodedRoute]);
+  }, [items, libraryQuery.isLoading, isStaleRouteData, encodedRoute]);
 
   useEffect(() => {
     if (!items.length || state.sortBy !== 'sort_title' || !browse.pinyin) return;
@@ -899,6 +907,7 @@ function LibraryCatalog({
       !hasFilters &&
       !state.startLetter &&
       !libraryQuery.isLoading &&
+      !isStaleRouteData &&
       !libraryQuery.error &&
       result !== undefined &&
       total === 0);
@@ -910,12 +919,17 @@ function LibraryCatalog({
     !hasFilters &&
     !state.startLetter &&
     (activeLibrary?.item_count === 0 ||
-      (!libraryQuery.isLoading && !libraryQuery.error && result !== undefined && items.length === 0));
+      (!libraryQuery.isLoading &&
+        !isStaleRouteData &&
+        !libraryQuery.error &&
+        result !== undefined &&
+        items.length === 0));
 
   const esWatched =
     !esLib &&
     !esTab &&
     !libraryQuery.isLoading &&
+    !isStaleRouteData &&
     !libraryQuery.error &&
     items.length === 0 &&
     onlyUnwatchedActive;
@@ -925,6 +939,7 @@ function LibraryCatalog({
     !esTab &&
     !esWatched &&
     !libraryQuery.isLoading &&
+    !isStaleRouteData &&
     !libraryQuery.error &&
     items.length === 0 &&
     (hasFilters || Boolean(state.startLetter));
@@ -1009,11 +1024,11 @@ function LibraryCatalog({
         : entry.item_count;
     }
     const allTotal =
-      selectedLibId === undefined && result?.total !== undefined
+      selectedLibId === undefined && !isStaleRouteData && result?.total !== undefined
         ? result.total
         : Object.values(perLib).reduce((sum, count) => sum + count, 0);
     return { perLib, allTotal };
-  }, [matchingLibraries, hasFilters, tabCountsQuery.data, selectedLibId, result?.total]);
+  }, [matchingLibraries, hasFilters, tabCountsQuery.data, selectedLibId, isStaleRouteData, result?.total]);
 
   const showPinyinRail =
     !esLib &&
@@ -1329,21 +1344,27 @@ function LibraryCatalog({
           />
         ) : libraryQuery.error ? (
           <CatalogError retry={() => void libraryQuery.refetch()} />
-        ) : libraryQuery.isLoading ? (
+        ) : libraryQuery.isLoading || (isStaleRouteData && items.length === 0) ? (
           <div className="catalog-skeleton-grid" aria-busy="true" aria-label="正在加载媒体库">
             <CatalogSkeletonCards count={INITIAL_SKELETON_COUNT} />
           </div>
         ) : items.length > 0 ? (
           <div className="media-grid catalog-handoff__posters" ref={resultsGrid}>
             <PosterPage
-              key={`${scopeToken}:${encodedRoute}`}
+              key={settledRouteKeyRef.current}
               libraryId={selectedLibId}
               category={category}
               browse={browse}
               queryKey={queryKey}
               items={items}
-              cursor={result?.next_cursor}
-              nextOffset={selectedLibId === undefined ? offset + items.length : undefined}
+              cursor={isStaleRouteData ? undefined : result?.next_cursor}
+              nextOffset={
+                isStaleRouteData
+                  ? undefined
+                  : selectedLibId === undefined
+                    ? offset + items.length
+                    : undefined
+              }
               total={result?.total}
               onOpenItem={onOpenItem}
               onPlayItem={onPlayItem}

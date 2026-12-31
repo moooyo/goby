@@ -523,6 +523,7 @@ export interface UseQueryResult<T> {
   readonly isLoading: boolean;
   readonly isFetching: boolean;
   readonly isRefreshing: boolean;
+  readonly isPreviousData: boolean;
   readonly updatedAt: number;
   readonly refetch: (opts?: { silent?: boolean }) => Promise<T | undefined>;
 }
@@ -796,20 +797,12 @@ export function useQuery<T>(
     [runFetch],
   );
 
-  const resolvedData =
-    snapshot.hasData
-      ? snapshot.data
-      : opts.keepPreviousData
-        ? previous.data
-        : undefined;
+  const isPreviousData =
+    !snapshot.hasData && Boolean(opts.keepPreviousData) && previous.data !== undefined;
+  const resolvedData = snapshot.hasData ? snapshot.data : isPreviousData ? previous.data : undefined;
   const resolvedUpdatedAt =
-    snapshot.hasData
-      ? snapshot.updatedAt
-      : opts.keepPreviousData
-        ? previous.updatedAt
-        : 0;
-  const hasVisibleData =
-    snapshot.hasData || (Boolean(opts.keepPreviousData) && previous.data !== undefined);
+    snapshot.hasData ? snapshot.updatedAt : isPreviousData ? previous.updatedAt : 0;
+  const hasVisibleData = snapshot.hasData || isPreviousData;
 
   return {
     data: resolvedData,
@@ -817,6 +810,7 @@ export function useQuery<T>(
     isLoading: enabled && !hasVisibleData && (snapshot.isFetching || snapshot.error === null),
     isFetching: enabled && snapshot.isFetching,
     isRefreshing: enabled && manualRefreshing,
+    isPreviousData,
     updatedAt: resolvedUpdatedAt,
     refetch,
   };

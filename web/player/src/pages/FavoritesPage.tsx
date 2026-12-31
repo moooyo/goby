@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import { CollectionCreateForm } from '../components/CollectionCreateForm';
 import { EmptyState } from '../components/EmptyState';
@@ -72,7 +72,7 @@ export function FavoritesPage({
         query: { favorite: true, kind, offset: 0, limit: GENRE_PAGE_SIZE },
         options: { signal },
       }),
-    { staleTimeMs: 0 },
+    { staleTimeMs: 0, keepPreviousData: true },
   );
 
   const collectionsQuery = useQuery(
@@ -136,19 +136,24 @@ export function FavoritesPage({
   }, [isLists, multiItemIdsKey, queryCache]);
 
   const data = query.data;
+  const isStaleFavoritesData = query.isPreviousData;
+  const settledRouteQueryRef = useRef(routeQuery ?? '');
+  if (!isStaleFavoritesData) {
+    settledRouteQueryRef.current = routeQuery ?? '';
+  }
   const movieCount = data?.kind_counts
     ? data.kind_counts.movie
-    : kind === 'movie'
+    : !isStaleFavoritesData && kind === 'movie'
       ? data?.total
       : undefined;
   const seriesCount = data?.kind_counts
     ? data.kind_counts.series
-    : kind === 'series'
+    : !isStaleFavoritesData && kind === 'series'
       ? data?.total
       : undefined;
   const allCount = data?.kind_counts
     ? data.kind_counts.movie + data.kind_counts.series
-    : !kind
+    : !isStaleFavoritesData && !kind
       ? data?.total
       : undefined;
 
@@ -177,7 +182,9 @@ export function FavoritesPage({
   ];
 
   const total = data?.total ?? 0;
-  const hasMore = Boolean(data && items.length < total && items.length < GENRE_OFFSET_LIMIT);
+  const hasMore = Boolean(
+    data && !isStaleFavoritesData && items.length < total && items.length < GENRE_OFFSET_LIMIT,
+  );
 
   async function handleLoadMore() {
     if (loadingMore || !hasMore) return;
@@ -359,7 +366,7 @@ export function FavoritesPage({
             重新加载
           </button>
         </div>
-      ) : query.isLoading ? (
+      ) : query.isLoading || (isStaleFavoritesData && items.length === 0) ? (
         <div className="catalog-skeleton-grid favorite-grid" aria-busy="true" aria-label="正在加载收藏">
           {Array.from({ length: 12 }, (_, index) => (
             <div className="catalog-skeleton" key={index}>
@@ -371,7 +378,7 @@ export function FavoritesPage({
         </div>
       ) : items.length > 0 ? (
         <>
-          <PosterPreviewProvider key={routeQuery ?? ''}>
+          <PosterPreviewProvider key={settledRouteQueryRef.current}>
             <div className="media-grid catalog-handoff__posters favorite-grid">
               {items.map((item) => (
                 <MediaCard
