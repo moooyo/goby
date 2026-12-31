@@ -307,6 +307,7 @@ export function DetailMediaTimeline({ itemId, versionId, asset, partIndex, fallb
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
+            onLostPointerCapture={handlePointerEnd}
             onKeyDown={handleLanesKeyDown}
           >
             <div className="detail-time-ruler" aria-hidden="true">
