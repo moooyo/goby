@@ -348,9 +348,14 @@ export function LibrariesPage({
               void refreshJobs();
             }}
             disabled={libsRefreshBusy && jobsRefreshBusy}
+            aria-busy={libsRefreshBusy}
           >
-            <AdminIcon name="refresh" size={15} />
-            <span>{libsRefreshBusy ? '刷新中…' : '刷新'}</span>
+            <AdminIcon
+              name="refresh"
+              size={15}
+              className={libsRefreshBusy ? 'icon-spin' : undefined}
+            />
+            <span>刷新</span>
           </button>
           <button
             type="button"

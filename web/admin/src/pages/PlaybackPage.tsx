@@ -272,9 +272,14 @@ export function PlaybackPage({
             className="btn btn-primary"
             onClick={() => void handleRefresh()}
             disabled={refreshBusy}
+            aria-busy={refreshBusy}
           >
-            <AdminIcon name="refresh" size={15} />
-            <span>{refreshBusy ? '刷新中…' : '刷新'}</span>
+            <AdminIcon
+              name="refresh"
+              size={15}
+              className={refreshBusy ? 'icon-spin' : undefined}
+            />
+            <span>刷新</span>
           </button>
         </div>
       </header>

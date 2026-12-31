@@ -396,9 +396,14 @@ export function OverviewPage({
             className="btn btn-ghost"
             onClick={() => void handleRefreshAll()}
             disabled={refreshBusy}
+            aria-busy={refreshBusy}
           >
-            <AdminIcon name="refresh" size={15} />
-            <span>{refreshBusy ? '刷新中…' : '刷新'}</span>
+            <AdminIcon
+              name="refresh"
+              size={15}
+              className={refreshBusy ? 'icon-spin' : undefined}
+            />
+            <span>刷新</span>
           </button>
           <button
             type="button"

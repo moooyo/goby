@@ -326,10 +326,15 @@ export function UserDetailDrawer({
                     type="button"
                     className="btn btn-ghost btn-sm"
                     disabled={loadingSessions || revokingAllSessions}
+                    aria-busy={loadingSessions}
                     onClick={() => onRefreshSessions(user.id)}
                   >
-                    <AdminIcon name="refresh" size={14} />
-                    {loadingSessions ? '刷新中…' : '刷新'}
+                    <AdminIcon
+                      name="refresh"
+                      size={14}
+                      className={loadingSessions ? 'icon-spin' : undefined}
+                    />
+                    <span>刷新</span>
                   </button>
                   <button
                     type="button"
@@ -441,10 +446,15 @@ export function UserDetailDrawer({
                     type="button"
                     className="btn btn-ghost btn-sm"
                     disabled={loadingPasskeys || clearingPasskeys}
+                    aria-busy={loadingPasskeys}
                     onClick={() => onRefreshPasskeys(user.id)}
                   >
-                    <AdminIcon name="refresh" size={14} />
-                    刷新
+                    <AdminIcon
+                      name="refresh"
+                      size={14}
+                      className={loadingPasskeys ? 'icon-spin' : undefined}
+                    />
+                    <span>刷新</span>
                   </button>
                   {passkeysLoaded && !passkeysError && passkeys.length > 0 && (
                     <button

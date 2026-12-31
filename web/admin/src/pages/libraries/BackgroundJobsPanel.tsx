@@ -113,9 +113,14 @@ export function BackgroundJobsPanel({
             className="btn btn-ghost btn-sm"
             onClick={onRefreshJobs}
             disabled={refreshBusy}
+            aria-busy={refreshBusy}
           >
-            <AdminIcon name="refresh" size={14} />
-            <span>{refreshBusy ? '刷新中…' : '刷新任务'}</span>
+            <AdminIcon
+              name="refresh"
+              size={14}
+              className={refreshBusy ? 'icon-spin' : undefined}
+            />
+            <span>刷新任务</span>
           </button>
         </div>
       </div>

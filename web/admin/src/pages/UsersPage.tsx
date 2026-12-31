@@ -958,9 +958,14 @@ export function UsersPage({ client, currentUserId, onSessionInvalidated }: Users
             className="btn btn-ghost"
             onClick={() => void handleRefreshAll()}
             disabled={loading}
+            aria-busy={loading}
           >
-            <AdminIcon name="refresh" size={15} />
-            {loading ? '刷新中…' : '刷新'}
+            <AdminIcon
+              name="refresh"
+              size={15}
+              className={loading ? 'icon-spin' : undefined}
+            />
+            <span>刷新</span>
           </button>
         </div>
       </header>
