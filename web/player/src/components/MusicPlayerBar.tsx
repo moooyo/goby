@@ -16,7 +16,7 @@ import {
   type AudioQueueState,
 } from '../lib/audioQueue.ts';
 import { Icon } from './Icons';
-import { ScrubCommitTracker } from '../lib/playbackTuning.ts';
+import { ScrubCommitTracker, watchRangePointerRelease } from '../lib/playbackTuning.ts';
 import { loadLocalPlaybackPrefs, saveLocalPlaybackPrefs } from '../lib/preferences.ts';
 import '../styles/music-bar.css';
 
@@ -40,14 +40,24 @@ const MusicProgressScrubber = memo(function MusicProgressScrubber({
     scrubTrackerRef.current = new ScrubCommitTracker();
   }
   const scrubTracker = scrubTrackerRef.current;
+  const releaseWatchCleanupRef = useRef<(() => void) | null>(null);
   const [positionMs, setPositionMs] = useState(0);
   const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
 
+  const stopReleaseWatch = useCallback(() => {
+    const stop = releaseWatchCleanupRef.current;
+    releaseWatchCleanupRef.current = null;
+    stop?.();
+  }, []);
+
   useEffect(() => {
+    stopReleaseWatch();
     scrubTracker.reset();
     setScrubbingMs(null);
     setPositionMs(0);
-  }, [resetKey, scrubTracker]);
+  }, [resetKey, scrubTracker, stopReleaseWatch]);
+
+  useEffect(() => () => stopReleaseWatch(), [stopReleaseWatch]);
 
   useEffect(() => {
     registerPositionUpdater((ms) => {
@@ -70,12 +80,13 @@ const MusicProgressScrubber = memo(function MusicProgressScrubber({
   );
 
   const commitActiveScrub = useCallback(() => {
+    stopReleaseWatch();
     const targetMs = scrubTracker.commitPointerDrag();
     setScrubbingMs(null);
     if (targetMs !== null) {
       commitSeek(targetMs);
     }
-  }, [scrubTracker, commitSeek]);
+  }, [stopReleaseWatch, scrubTracker, commitSeek]);
 
   const displayedMs = scrubbingMs ?? positionMs;
 
@@ -90,22 +101,19 @@ const MusicProgressScrubber = memo(function MusicProgressScrubber({
         step={500}
         value={Math.min(displayedMs, totalMs)}
         onPointerDown={(e) => {
-          try {
-            e.currentTarget.setPointerCapture?.(e.pointerId);
-          } catch {
-            // Ignore synthetic pointer events without an active pointerId.
-          }
+          if (e.button !== 0) return;
           scrubTracker.beginPointerDrag(displayedMs);
           setScrubbingMs(displayedMs);
+          stopReleaseWatch();
+          releaseWatchCleanupRef.current = watchRangePointerRelease({
+            input: e.currentTarget,
+            pointerId: e.pointerId,
+            pointerType: e.pointerType,
+            onRelease: commitActiveScrub,
+          });
         }}
         onPointerUp={(e) => {
-          try {
-            if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-              e.currentTarget.releasePointerCapture?.(e.pointerId);
-            }
-          } catch {
-            // Ignore pointer release errors.
-          }
+          if (e.button !== 0) return;
           commitActiveScrub();
           e.currentTarget.blur();
         }}

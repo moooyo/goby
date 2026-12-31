@@ -215,22 +215,9 @@ const PlayerScrubberRow = memo(function PlayerScrubberRow({
           value={Math.min(displayedPositionMs, effectiveDurationMs)}
           aria-label="播放进度"
           aria-valuetext={`${elapsed} / ${formatTimestampMs(totalMs)}`}
-          onPointerDown={(e) => {
-            try {
-              e.currentTarget.setPointerCapture?.(e.pointerId);
-            } catch {
-              // Ignore synthetic pointer events without active pointerId.
-            }
-            handlePointerDown(displayedPositionMs);
-          }}
+          onPointerDown={(e) => handlePointerDown(e, displayedPositionMs)}
           onPointerUp={(e) => {
-            try {
-              if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-                e.currentTarget.releasePointerCapture?.(e.pointerId);
-              }
-            } catch {
-              // Ignore release errors.
-            }
+            if (e.button !== 0) return;
             handlePointerEnd();
             e.currentTarget.blur();
           }}

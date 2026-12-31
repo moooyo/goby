@@ -4,10 +4,12 @@ import {
   useMemo,
   useRef,
   useState,
+  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from 'react';
 import type { PlaybackMarker } from '../../lib/api.ts';
 import { extractChapterMarkers, findActiveChapter } from '../../lib/bif.ts';
+import { watchRangePointerRelease } from '../../lib/playbackTuning.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import type { PlayerController } from './playerStore.ts';
 import type { ScrubPreviewState } from './types.ts';
@@ -74,6 +76,13 @@ export function useScrubPreview({
   const hoverRafIdRef = useRef<number | null>(null);
   const pendingScrubMsRef = useRef<number | null>(null);
   const scrubRafIdRef = useRef<number | null>(null);
+  const releaseWatchCleanupRef = useRef<(() => void) | null>(null);
+
+  const stopReleaseWatch = useCallback(() => {
+    const stop = releaseWatchCleanupRef.current;
+    releaseWatchCleanupRef.current = null;
+    stop?.();
+  }, []);
 
   const clearPendingScrubChange = useCallback(() => {
     pendingScrubMsRef.current = null;
@@ -93,6 +102,7 @@ export function useScrubPreview({
   }, []);
 
   resetScrubRef.current = () => {
+    stopReleaseWatch();
     clearPendingScrubHover();
     clearPendingScrubChange();
     setScrubbingMs(null);
@@ -119,6 +129,7 @@ export function useScrubPreview({
     window.addEventListener('resize', invalidateRect);
     return () => {
       window.removeEventListener('resize', invalidateRect);
+      stopReleaseWatch();
       if (hoverRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(hoverRafIdRef.current);
         hoverRafIdRef.current = null;
@@ -128,7 +139,7 @@ export function useScrubPreview({
         scrubRafIdRef.current = null;
       }
     };
-  }, []);
+  }, [stopReleaseWatch]);
 
   const readCachedTrackRect = useCallback(() => {
     const track = scrubberTrackRef.current;
@@ -204,17 +215,8 @@ export function useScrubPreview({
     }
   }, [clearPendingScrubHover, scrubTracker]);
 
-  const handlePointerDown = useCallback(
-    (currentMs: number) => {
-      ensureBifLoaded();
-      scrubTracker.beginPointerDrag(currentMs);
-      setScrubbingMs(currentMs);
-      onScrubbingChange(true);
-    },
-    [ensureBifLoaded, scrubTracker, onScrubbingChange],
-  );
-
   const commitActiveScrub = useCallback(() => {
+    stopReleaseWatch();
     clearPendingScrubChange();
     const targetMs = scrubTracker.commitPointerDrag();
     setScrubbingMs(null);
@@ -222,12 +224,30 @@ export function useScrubPreview({
     if (targetMs !== null) {
       seekToMs(targetMs);
     }
-  }, [clearPendingScrubChange, seekToMs, scrubTracker, onScrubbingChange]);
+  }, [stopReleaseWatch, clearPendingScrubChange, seekToMs, scrubTracker, onScrubbingChange]);
 
   const handlePointerEnd = useCallback(() => {
     commitActiveScrub();
     setScrubPreview(null);
   }, [commitActiveScrub]);
+
+  const handlePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLInputElement>, currentMs: number) => {
+      if (event.button !== 0) return;
+      ensureBifLoaded();
+      scrubTracker.beginPointerDrag(currentMs);
+      setScrubbingMs(currentMs);
+      onScrubbingChange(true);
+      stopReleaseWatch();
+      releaseWatchCleanupRef.current = watchRangePointerRelease({
+        input: event.currentTarget,
+        pointerId: event.pointerId,
+        pointerType: event.pointerType,
+        onRelease: handlePointerEnd,
+      });
+    },
+    [ensureBifLoaded, scrubTracker, onScrubbingChange, stopReleaseWatch, handlePointerEnd],
+  );
 
   const applyScrubPreviewMs = useCallback(
     (nextMs: number, updateScrubbingState: boolean) => {
